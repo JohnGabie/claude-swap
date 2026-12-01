@@ -374,6 +374,69 @@ def test_card_of_an_account_with_no_reading_shows_its_message_and_no_bars(tmp_pa
         assert "@" not in html and "#4" in html
 
 
+# ---- the account email (AE1, AE2) ------------------------------------------------
+
+WORK_EMAIL = "work@example.com"
+EMAIL_LINE = f'<div class="t2 em" title="{WORK_EMAIL}">{WORK_EMAIL}</div>'
+
+
+def email_item(email=WORK_EMAIL, nobudget=False, **b):
+    c = card(1, 33.0, 95.0)
+    c["email"] = email
+    if not nobudget:
+        c["budget"] = budget(**b)
+    return pill.pill_payload([c], "right", "black", pill.window_layout("right", 1, AREA))["items"][0]
+
+
+@needs_node
+def test_card_shows_the_email(tmp_path):
+    # S1: the email is its own line after the head line and before "Pro · lido agora", its title the full email
+    html = card_html(tmp_path, email_item())
+    head = f"<div class=head><div class=t1>#1</div>{EMAIL_LINE}"
+    assert html.startswith(head + "<div class=t2>Pro · lido agora</div></div>")
+    text = card_text(tmp_path, email_item())
+    assert text.index("#1") < text.index(WORK_EMAIL) < text.index("Pro · lido agora")
+    # a card with no budget and a card with only a message show the line too (AE1)
+    assert card_html(tmp_path, email_item(nobudget=True)).startswith(head + "</div>")
+    msg = email_item(nobudget=True)
+    msg.update(rows=[], message="Not signed in")
+    assert card_html(tmp_path, msg) == head + "</div><div class=msg>Not signed in</div>"
+    # an account with no email shows no email line
+    for nobudget in (False, True):
+        assert 'class="t2 em"' not in card_html(tmp_path, email_item(email=None, nobudget=nobudget))
+    # one line with an ellipsis when it does not fit
+    assert ".em{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" in pill.PILL_PAGE
+
+
+EMAIL_254 = "a" * 242 + "@example.com"
+
+
+@pytest.mark.parametrize("bad", [
+    None, 5, 1.5, True, b"a@example.com", ["a@example.com"], {"email": "a@example.com"}, "",
+    "a" + EMAIL_254, "a\x00@example.com", "a\n@example.com", "a\t@example.com", "a\x1b@example.com",
+    "a\x7f@example.com", "a\x85@example.com",
+])
+def test_bad_email_values_become_none(bad):
+    # AE2: only a str of 1 to 254 characters with no control character passes; any other value becomes None
+    from claude_swap import lines_page
+    from claude_swap.settings import AutoSwitchSettings
+
+    def window_email(value):
+        api = lines_page.LinesWindowApi(AutoSwitchSettings, dict, lambda: [{**card(1), "email": value}], lambda: True,
+                                        lambda c, a: {"ok": True}, lambda: None, lambda: None)
+        return api.get()["accounts"][0]["email"]
+
+    assert pill.account_email(bad) is None
+    assert email_item(email=bad)["email"] is None
+    assert window_email(bad) is None
+    for good in ("x", WORK_EMAIL, EMAIL_254, "ação@example.com"):
+        assert pill.account_email(good) == good
+        assert email_item(email=good)["email"] == good  # EMAIL_254: the last length that passes
+        assert window_email(good) == good
+    no_field = pill.pill_payload([card(1)], "right", "black", pill.window_layout("right", 1, AREA))
+    assert no_field["items"][0]["email"] is None
+
+
 @needs_node
 def test_card_bar_follows_the_level_rule_and_week_is_always_available(tmp_path):
     levels = run_page(tmp_path, "[0, 69.9, 70, 89.9, 90, 100, null].map(lvl)")
@@ -447,7 +510,8 @@ def test_square_is_inside_the_pill_length_and_the_payload():
 
 def test_card_is_300_wide_and_the_window_has_room_for_it():
     assert pill.CARD_W == 300
-    assert pill.CARD_MAX_H == 600  # SL4 replaces FP10's 372: the open "Limites desta conta" section; tallest measured 571
+    # SL4 replaces FP10's 372: the open "Limites desta conta" section. Tallest measured 587, with the email line (AE1)
+    assert pill.CARD_MAX_H == 600
 
 
 def test_payload_passes_the_card_budget_through():
@@ -624,7 +688,9 @@ def test_payload_sends_only_the_named_fields_to_the_page():
     fleet = {"sparkline24h": [1.0] * 24, "pace": 86, "level": "neutral", "email": FAKE_EMAIL}
     payload = payload_of(c, fleet=fleet)
     item = payload["items"][0]
-    assert set(item) == {"num", "active", "disabled", "five", "week", "rank", "alert", "message", "budget", "rows"}
+    assert set(item) == {"num", "active", "disabled", "five", "week", "rank", "alert", "message", "budget", "rows",
+                         "email"}
+    assert item["email"] == FAKE_EMAIL  # the email field only (AE2): never the title, the tag or the organization
     assert set(item["budget"]) == set(budget())
     assert all(set(r) == {"label", "pct", "reset", "age"} for r in item["rows"])
     assert set(payload["fleet"]) == {"sparkline24h", "pace", "level"}
@@ -694,7 +760,11 @@ def test_no_identity_reaches_the_payload_or_any_html_of_the_page(tmp_path):
     assert len(out["html"]) == len(cards) == 97
     for html in out["html"]:
         assert html + "<div class=arrow></div>" in out["wrote"]  # the recorder saw each card the page drew
-    everything = [sent, *out["html"], *out["wrote"]]
+    # AE0: only the email field has "@": no organization, no title, no tag
+    assert [it.pop("email") for it in payload["items"]] == [FAKE_EMAIL] * len(cards)
+    line = f'<div class="t2 em" title="{FAKE_EMAIL}">{FAKE_EMAIL}</div>'
+    assert all(html.count(line) == 1 for html in out["html"])  # the one email line of each card
+    everything = [json.dumps(payload), *(t.replace(line, "") for t in [*out["html"], *out["wrote"]])]
     for leak in ("@", "leakalias", "Organization", "org-fake"):
         assert [text for text in everything if leak in text][:1] == [], leak
 
@@ -710,7 +780,8 @@ def test_no_identity_reaches_the_payload_or_any_html_of_the_page(tmp_path):
 def test_card_without_budget_head_is_the_number_and_the_state_only(tmp_path, active, disabled, head, read):
     c = real_card(4, None if read else UsageEntry(), active, disabled, alias="leakalias")
     html = card_html(tmp_path, payload_of(c)["items"][0])
-    assert html.startswith(f"<div class=head><div class=t1>{head}</div></div>"), html
+    email = f'<div class="t2 em" title="{FAKE_EMAIL}">{FAKE_EMAIL}</div>'  # the email line (AE1)
+    assert html.startswith(f"<div class=head><div class=t1>{head}</div>{email}</div>"), html
     assert "class=t2" not in html
 
 
@@ -1027,12 +1098,15 @@ def test_pill_lines_payload_has_no_identity(tmp_path):
         c["budget"] = budget(alias=FAKE_ID)
         cards.append(c)
     payload = lines_payload(*cards, general={**GENERAL, "email": FAKE_ID}, open_=True)
-    sent = json.dumps(payload)
-    assert "@" not in sent
+    # AE0: only the email field has "@": no organization, no title, no tag
     out = run_lines(tmp_path, "render(p); const html = p.items.map((it, i) => (showCard(i), cardAct('own'), cardHtml(it)));"
                               " return {html, wrote: __wrote};", payload)
+    assert [it.pop("email") for it in payload["items"]] == [FAKE_ID] * 3
+    assert "@" not in json.dumps(payload)
     assert len(out["html"]) == 3 and all("Limites desta conta" in h and "type=range" in h for h in out["html"])
-    assert [t for t in [*out["html"], *out["wrote"]] if "@" in t or "Organization" in t] == []
+    line = f'<div class="t2 em" title="{FAKE_ID}">{FAKE_ID}</div>'
+    assert all(h.count(line) == 1 for h in out["html"])
+    assert [t for t in [*out["html"], *out["wrote"]] if "@" in t.replace(line, "") or "Organization" in t] == []
 
 
 GENERAL_ON = "<span class=on data-act=general>Usar os gerais</span>"

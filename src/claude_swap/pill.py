@@ -18,6 +18,7 @@ import math
 import os
 import subprocess
 import threading
+import unicodedata
 
 from claude_swap.models import normalize_alias
 
@@ -128,7 +129,7 @@ def pill_position(edge: str, size: tuple[int, int], area: tuple[int, int, int, i
 
 
 # The tallest account card: FP10's rows plus the open "Limites desta conta" section (SL4 replaces FP10's 372)
-CARD_MAX_H = 600  # tallest measured in Chrome: 571 (3-line alert, critical line, open section, error line)
+CARD_MAX_H = 600  # tallest measured in Chrome: 587 (email line, 3-line alert, critical line, open section, error line)
 
 
 def window_layout(edge: str, n_accounts: int, area: tuple[int, int, int, int], offset: int = 0) -> dict:
@@ -189,6 +190,17 @@ def _alias(value) -> str | None:
         return None
 
 
+EMAIL_MAX = 254  # the longest email a page shows (AE2)
+
+
+def account_email(value) -> str | None:
+    """The account email a page may show (AE2): a ``str`` of 1 to ``EMAIL_MAX`` characters with no
+    control character; any other value is None. One checker for the pill item and the lines window."""
+    if not isinstance(value, str) or not 1 <= len(value) <= EMAIL_MAX:
+        return None
+    return None if any(unicodedata.category(ch) == "Cc" for ch in value) else value
+
+
 def _budget(card: dict) -> dict | None:
     b = card.get("budget")
     if not isinstance(b, dict):
@@ -237,6 +249,7 @@ def _item(c: dict) -> dict:
         "alert": c.get("alert") if isinstance(c.get("alert"), str) else None,
         "message": c.get("message"),
         "budget": _budget(c),
+        "email": account_email(c.get("email")),
         "rows": [
             {"label": r["label"], "pct": r.get("pct"), "reset": r.get("reset"), "age": r.get("age")}
             for r in c.get("rows") or ()
@@ -253,8 +266,9 @@ def pill_payload(cards: list[dict], edge: str, theme: str, layout: dict, fold: b
                  card_limits_open: bool = False) -> dict:
     """Everything the page needs to draw the pill and, on hover, each account's card.
 
-    Only named fields reach the page. A card's ``title`` (alias or email) and ``tag`` (the organization
-    name, which holds the email on a personal account) never do (FP10).
+    Only named fields reach the page. An item's ``email`` is the card's ``email`` field (AE2), checked by
+    ``account_email``. A card's ``title`` (alias or email) and ``tag`` (the organization name, which holds
+    the email on a personal account) never reach the page (AE0).
     """
     pw, ph = pill_size(edge, len(cards))
     return {
@@ -379,6 +393,7 @@ body.edge-top{--cy:-8px;--origin:center top}body.edge-bottom{--cy:8px;--origin:c
 /* The account card (FP10) */
 .t1{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .t2{color:var(--dim);font-size:11.5px;margin-top:2px}
+.em{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .m{margin-top:16px}.mr{display:flex;justify-content:space-between;align-items:baseline}
 .m .k{color:var(--ink2);font-size:12px}.m .r{color:var(--dim);font-size:11px}
 .m .v{font-size:18px;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}
@@ -557,13 +572,15 @@ function meters(it,b){
  return out.join('');
 }
 // The account card's HTML (FP10). Without budget data it is today's rows in the new style.
-// No identity field reaches it: the payload has no title and no tag, and the alias is a checked alias (FP-D4).
+// The account email is the one identity field (AE1): its own line under the head line, escaped in the text and
+// the title. The payload has no title, no tag and no organization, and the alias is a checked alias (AE0).
 function cardHtml(it){
  const b=it.budget;
  const state=(it.active?' \\u00b7 conta ativa':'')+(it.disabled?' \\u00b7 pausada':'');
+ const email=it.email?`<div class="t2 em" title="${esc(it.email)}">${esc(it.email)}</div>`:'';
  const head=b
-  ?`<div class=head><div class=t1>#${esc(it.num)}${b.alias?' '+esc(b.alias):''}${state}</div><div class=t2>${esc([cap(b.plan),readAge(b.readAgeS)].filter(Boolean).join(' \\u00b7 '))}</div></div>`
-  :`<div class=head><div class=t1>#${esc(it.num)}${state}</div></div>`;
+  ?`<div class=head><div class=t1>#${esc(it.num)}${b.alias?' '+esc(b.alias):''}${state}</div>${email}<div class=t2>${esc([cap(b.plan),readAge(b.readAgeS)].filter(Boolean).join(' \\u00b7 '))}</div></div>`
+  :`<div class=head><div class=t1>#${esc(it.num)}${state}</div>${email}</div>`;
  const alert=it.alert?`<div class=alert-msg>* ${esc(it.alert)}</div>`:'';
  if(!it.rows.length) return head+alert+(it.message?`<div class=msg>${esc(it.message)}</div>`:'');
  if(!b) return head+alert+it.rows.map(r=>`<div class="row ${r.label==='7d'?'wk':'l'+lvl(r.pct)}"><div class=top><span>${esc(NAMES[r.label]||r.label)}</span><span>${esc(resetText(r.reset,r.label))}</span></div>
