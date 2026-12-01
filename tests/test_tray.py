@@ -689,8 +689,10 @@ def test_run_lines_window_api_order_of_args(tray_run):
     got = api.get()  # core settings, policies, the tray's cards and the auto-switch state, each in its place
     assert {k: got[k] for k in ("five", "week", "autoSwitch")} == {"five": 90.0, "week": 97.0, "autoSwitch": False}
     assert got["accounts"] == [
-        {"num": "1", "five": 90.0, "week": 97.0, "own5": False, "ownWeek": False, "use5": 10.0, "useWeek": 5.0},
-        {"num": "2", "five": 90.0, "week": 92.0, "own5": False, "ownWeek": True, "use5": 20.0, "useWeek": 10.0}]
+        {"num": "1", "five": 90.0, "week": 97.0, "own5": False, "ownWeek": False, "use5": 10.0, "useWeek": 5.0,
+         "email": None},
+        {"num": "2", "five": 90.0, "week": 92.0, "own5": False, "ownWeek": True, "use5": 20.0, "useWeek": 10.0,
+         "email": None}]
     tray_run.ctl.settings.auto_switch = True
     assert api.get()["autoSwitch"] is True
     sets = tray_run.wake.sets

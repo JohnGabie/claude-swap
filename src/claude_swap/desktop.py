@@ -164,6 +164,7 @@ def card_dict(acc: AccountSnapshot, now: float) -> dict:
     d = asdict(v)
     d["rows"] = list(d["rows"])
     d["num"] = acc.number
+    d["email"] = acc.email  # the only source of a page's email (AE2); never parsed from title or tag
     return d
 
 

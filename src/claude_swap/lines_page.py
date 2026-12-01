@@ -5,8 +5,10 @@ account's own lines are only shown. ``LinesWindow`` opens the window beside the 
 ``LinesWindowApi`` is what the page calls through ``pywebview.api``. The pure parts (the card ``lines``
 field, the general lines) are import-safe without pywebview.
 
-Privacy (SL6): no email, organization name or token reaches the page, a return value or a log line. A
-failure returns a fixed text and logs its exception type name only.
+Privacy (SL6, AE0): the account email is the one identity field of the page, the ``email`` of each
+account of ``get()``, checked by ``pill.account_email``. No organization name, card title, card tag or
+token reaches the page or a return value, and no email reaches a log line. A failure returns a fixed
+text and logs its exception type name only.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import threading
 
 from claude_swap import fleet_page, lines, worktime
 from claude_swap.models import AccountPolicy
+from claude_swap.pill import account_email
 from claude_swap.settings import AutoSwitchSettings
 from claude_swap.tray import THRESHOLD_MAX, THRESHOLD_MIN
 
@@ -149,7 +152,8 @@ class LinesWindowApi:
             for card in self._cards():
                 num = card.get("num")
                 fields = line_fields(policies.get(num) or AccountPolicy(), core.threshold, core.weekly_threshold)
-                accounts.append({"num": num, **fields, "use5": _use(card, "5h"), "useWeek": _use(card, "7d")})
+                accounts.append({"num": num, **fields, "use5": _use(card, "5h"), "useWeek": _use(card, "7d"),
+                                 "email": account_email(card.get("email"))})
             return {"five": float(core.threshold),
                     "week": None if core.weekly_threshold is None else float(core.weekly_threshold),
                     "autoSwitch": self._auto() is True,
@@ -268,6 +272,11 @@ input[type=range]:disabled::-webkit-slider-thumb{background:#5A6466;cursor:defau
 .acc:hover{background:var(--raised)}
 .acc .n{font:650 12px/1 system-ui,sans-serif;color:var(--ink2)}
 .acc .v{color:var(--muted);font-size:11.5px;font-variant-numeric:tabular-nums}
+.acc.em{align-items:start}
+.acc.em .n{line-height:17px}
+.acc.em .chip{align-self:center}
+.acc .id{display:flex;flex-direction:column;min-width:0}
+.acc .e{color:var(--ink);font-size:12px;line-height:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .chip{font:600 11px/1 system-ui,sans-serif;padding:3px 7px;border-radius:6px;white-space:nowrap;background:var(--raised);
  color:var(--muted)}
 .chip.own{background:rgba(238,155,0,.14);color:var(--warning)}
@@ -313,7 +322,11 @@ function chip(a){
  const t=[a.own5?'5 h '+lnum(a.five):'',a.ownWeek?'sem '+lnum(a.week):''].filter(Boolean).join(' · ');
  return `<span class="chip own">${t}</span>`;
 }
-const row=a=>`<div class=acc><span class=n>#${esc(a.num)}</span><span class=v>5 h ${use(a.use5)} · sem ${use(a.useWeek)}</span>${chip(a)}</div>`;
+// An account with an email (AE1): "#n" and the email on the first line, the use text on the second line
+const usev=a=>`<span class=v>5 h ${use(a.use5)} · sem ${use(a.useWeek)}</span>`;
+const row=a=>a.email
+ ?`<div class="acc em"><span class=n>#${esc(a.num)}</span><span class=id><span class=e title="${esc(a.email)}">${esc(a.email)}</span>${usev(a)}</span>${chip(a)}</div>`
+ :`<div class=acc><span class=n>#${esc(a.num)}</span>${usev(a)}${chip(a)}</div>`;
 function fill(s){s.style.setProperty('--p',((Number(s.value)-LMIN)/(LMAX-LMIN)*100).toFixed(2)+'%');}
 function showFive(v){$('v5').textContent=lnum(v)+'%';$('h5').textContent='Troca quando a janela de 5 h passa de '+lnum(v)+'%.';fill(s5);}
 function showWeek(v){$('vw').textContent=lnum(v)+'%';fill(sw);}

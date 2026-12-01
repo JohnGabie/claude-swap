@@ -15,10 +15,12 @@ import threading
 
 import pytest
 
-from claude_swap import fleet_page, lines_page
-from claude_swap.models import AccountPolicy
+from claude_swap import desktop, fleet_page, lines_page, pill
+from claude_swap.models import AccountPolicy, AccountSnapshot
 from claude_swap.settings import AutoSwitchSettings
+from claude_swap.usage_store import UsageEntry
 
+import tests.test_pill as pill_tests
 from tests.test_fleet_page import _oklch, _page_colors
 
 needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
@@ -350,10 +352,14 @@ def test_lines_window_get_shape():
     assert got == {
         "five": 90.0, "week": 97.0, "autoSwitch": True, "workDays": "all",
         "accounts": [
-            {"num": "1", "five": 90.0, "week": 97.0, "own5": False, "ownWeek": False, "use5": 12.0, "useWeek": 40.0},
-            {"num": "2", "five": 85.0, "week": 97.0, "own5": True, "ownWeek": False, "use5": None, "useWeek": None},
-            {"num": "3", "five": 90.0, "week": 92.5, "own5": False, "ownWeek": True, "use5": 48.4, "useWeek": 81.0},
-            {"num": "4", "five": 80.0, "week": 93.0, "own5": True, "ownWeek": True, "use5": 10.0, "useWeek": 20.0},
+            {"num": "1", "five": 90.0, "week": 97.0, "own5": False, "ownWeek": False, "use5": 12.0, "useWeek": 40.0,
+             "email": None},
+            {"num": "2", "five": 85.0, "week": 97.0, "own5": True, "ownWeek": False, "use5": None, "useWeek": None,
+             "email": None},
+            {"num": "3", "five": 90.0, "week": 92.5, "own5": False, "ownWeek": True, "use5": 48.4, "useWeek": 81.0,
+             "email": None},
+            {"num": "4", "five": 80.0, "week": 93.0, "own5": True, "ownWeek": True, "use5": 10.0, "useWeek": 20.0,
+             "email": None},
         ]}
     # no general weekly line: "week" is null, each account's effective weekly line is its 5-hour line
     unset = make_api(core=AutoSwitchSettings(threshold=88.0), auto=False).get()
@@ -362,7 +368,8 @@ def test_lines_window_get_shape():
     assert all(isinstance(a["five"], float) and isinstance(a["week"], float) for a in unset["accounts"])
     # an account the store does not know gets the general lines
     assert make_api(policies={}).get()["accounts"][3] == {
-        "num": "4", "five": 90.0, "week": 97.0, "own5": False, "ownWeek": False, "use5": 10.0, "useWeek": 20.0}
+        "num": "4", "five": 90.0, "week": 97.0, "own5": False, "ownWeek": False, "use5": 10.0, "useWeek": 20.0,
+        "email": None}
 
 
 def test_lines_window_get_drops_bad_use_values():
@@ -449,6 +456,58 @@ def test_with_lines_and_general_lines():
     assert lines_page.general_lines(90.0, None) == {"five": 90.0, "week": 90.0}
     assert lines_page.general_lines(88, 97) == {"five": 88.0, "week": 97.0}
     assert isinstance(lines_page.general_lines(88, 97)["five"], float)
+
+
+# ---- the account email (AE1, AE2, AE3) ----------------------------------------------------
+
+HOSTILE = '"><img src=x onerror=alert(1)>@example.com'
+
+
+@needs_node
+def test_email_is_escaped_in_card_and_window(tmp_path):
+    # S2: a hostile email is text in the card (budget, no budget, message only) and in the lines window rows
+    cards = [pill_tests.lines_card(num=1), pill_tests.lines_card(num=2, b=False), pill_tests.card(3)]
+    cards[2].update(rows=[], message="Not signed in")
+    for c in cards:
+        c["email"] = HOSTILE
+    payload = pill_tests.lines_payload(*cards, open_=True)
+    assert [it["email"] for it in payload["items"]] == [HOSTILE] * 3
+    drawn = pill_tests.run_live(tmp_path, "render(p); p.items.forEach((it, i) => showCard(i));"
+                                          " return __wrote.filter(t => t.includes('example.com'));", payload)
+    assert len({t for t in drawn if t.startswith("<div class=head>")}) == 3  # each card was drawn with its email
+    assert all("<img" not in t for t in drawn)
+    assert all('title="&quot;&gt;&lt;img src=x onerror=alert(1)&gt;@example.com"' in t for t in drawn)
+    got = make_api(cards=[{**card(1, 12.0, 40.0), "email": HOSTILE}, card(2)]).get()
+    assert [a["email"] for a in got["accounts"]] == [HOSTILE, None]
+    rows = drive(tmp_path, "return state();", got)["accs"]["innerHTML"]
+    assert "example.com" in rows and "<img" not in rows
+    assert '"&quot;&gt;&lt;img src=x onerror=alert(1)&gt;@example.com"' in rows  # the title attribute
+    assert ">&quot;&gt;&lt;img src=x onerror=alert(1)&gt;@example.com<" in rows  # the text
+    # AE1: the row email is one line with an ellipsis
+    assert ".acc .e{color:var(--ink);font-size:12px;line-height:17px;white-space:nowrap;overflow:hidden;" \
+           "text-overflow:ellipsis}" in lines_page.LINES_PAGE
+
+
+def test_payload_has_the_email_and_no_organization():
+    # S3: the email comes from AccountSnapshot.email only; no title, tag or organization reaches either payload
+    usage = UsageEntry(last_good={"five_hour": {"pct": 10.0}, "seven_day": {"pct": 20.0}}, age_s=0.0)
+    accounts = [AccountSnapshot(number=str(n), email=email, org_name="org@example.net", org_uuid="org-fake",
+                                is_active=n == 1, kind="oauth", switchable=True, usage=usage, alias=alias)
+                for n, email, alias in ((1, "work@example.com", ""), (2, "home@example.com", "casa"))]
+    cards = [desktop.card_dict(a, 0.0) for a in accounts]
+    assert cards[0]["title"] == "#1  work@example.com" and cards[0]["tag"] == "org@example.net"
+    assert cards[1]["title"] == "#2  casa"  # the alias hides the email in the title, never in the email field
+    shown = lines_page.with_lines(cards, {}, 90.0, None)
+    payload = pill.pill_payload(shown, "right", "black", pill.window_layout("right", 2, (0, 32, 1600, 868)),
+                                general_lines=lines_page.general_lines(90.0, None), card_limits_open=True)
+    got = make_api(cards=cards).get()
+    assert [it["email"] for it in payload["items"]] == ["work@example.com", "home@example.com"]
+    assert [a["email"] for a in got["accounts"]] == ["work@example.com", "home@example.com"]
+    for out in (payload, got):
+        sent = json.dumps(out)
+        assert sent.count("work@example.com") == 1 and sent.count("home@example.com") == 1
+        assert sent.count("@") == 2  # one email per account, nothing else
+        assert "example.net" not in sent and "org-fake" not in sent and "casa" not in sent
 
 
 @needs_node
