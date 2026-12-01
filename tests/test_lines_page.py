@@ -488,6 +488,23 @@ def test_email_is_escaped_in_card_and_window(tmp_path):
            "text-overflow:ellipsis}" in lines_page.LINES_PAGE
 
 
+@needs_node
+def test_window_row_has_the_email_then_the_use_then_the_chip(tmp_path):
+    # AE1: "#n", then the email over the use text in one column, then the line chip at the right
+    accounts = [{**account(1), "email": "work@example.com"},
+                {**account(5, 48.0, 81.0, five=80.0, week=90.0, own5=True, own_week=True), "email": "home@example.net"}]
+    rows = drive(tmp_path, "return state();", data(accounts=accounts))["accs"]["innerHTML"]
+    assert rows == (
+        '<div class="acc em"><span class=n>#1</span><span class=id>'
+        '<span class=e title="work@example.com">work@example.com</span><span class=v>5 h 12% · sem 40%</span></span>'
+        '<span class=chip>geral</span></div>'
+        '<div class="acc em"><span class=n>#5</span><span class=id>'
+        '<span class=e title="home@example.net">home@example.net</span><span class=v>5 h 48% · sem 81%</span></span>'
+        '<span class="chip own">5 h 80 · sem 90</span></div>')
+    # the email column may shrink below the email width, so the ellipsis works and the chip keeps its place
+    assert ".acc .id{display:flex;flex-direction:column;min-width:0}" in lines_page.LINES_PAGE
+
+
 def test_payload_has_the_email_and_no_organization():
     # S3: the email comes from AccountSnapshot.email only; no title, tag or organization reaches either payload
     usage = UsageEntry(last_good={"five_hour": {"pct": 10.0}, "seven_day": {"pct": 20.0}}, age_s=0.0)
