@@ -33,6 +33,7 @@ DEFAULT_PERIOD = "7d"
 NOW_PERIOD = "1h"  # the period whose "Agora" tile gives the active card's "Consumo agora"
 
 _PLAN = re.compile(r"[a-z_]+")
+_MONTH = re.compile(r"\d{4}-(?:0[1-9]|1[0-2])")
 _ISO = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
 
 
@@ -255,15 +256,19 @@ class FleetPanelApi:
         self._on_close = on_close
         self._clock = clock
 
-    def get(self, period=DEFAULT_PERIOD) -> dict:
-        """The ``build_fleet`` payload; ``{"loading": true}`` until the first history build."""
-        if not (isinstance(period, str) and period in fleet_view.PERIODS):
+    def get(self, period=DEFAULT_PERIOD, month=None) -> dict:
+        """The ``build_fleet`` payload; ``{"loading": true}`` until the first history build.
+
+        ``period`` may be ``"months"``; then ``month`` (``"YYYY-MM"``) picks one month."""
+        if not (isinstance(period, str) and (period in fleet_view.PERIODS or period == fleet_view.MONTHS_PERIOD)):
             period = DEFAULT_PERIOD
+        month = month if period == fleet_view.MONTHS_PERIOD and isinstance(month, str) and _MONTH.fullmatch(month) else None
         data = self._history.data()
         if data is None:
             return {"error": True} if self._history.failed else {"loading": True}
         try:
-            payload = fleet_view.build_fleet(self._budget(), data, self._decisions(), self._clock(), period)
+            payload = fleet_view.build_fleet(self._budget(), data, self._decisions(), self._clock(), period,
+                                             month=month)
         except Exception as e:  # noqa: BLE001 - the page shows an empty panel, the log has the type only
             _logger.warning("fleet panel payload failed: %s", type(e).__name__)
             return {"error": True}
@@ -313,6 +318,11 @@ body{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);us
 .ht{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:400px}
 .ht em{font-style:normal;font-weight:400;color:var(--ink2);font-size:11.5px;margin-left:10px}
 .ht em i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;vertical-align:0}
+.ht em a{cursor:pointer;color:var(--ink);padding:0 5px;font-size:14px;line-height:1;user-select:none}
+.ht em a.off{opacity:.25;cursor:default}
+#right.off{visibility:hidden}
+#chart rect.hit{fill:transparent;cursor:pointer}
+#chart rect.hit:hover{fill:var(--grid);opacity:.5}
 .ht em b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
 .seg{display:inline-flex;background:var(--raised);border-radius:8px;padding:2px}
 .seg b{font:600 11px system-ui,sans-serif;padding:3px 8px;border-radius:6px;color:var(--ink2);cursor:pointer}
@@ -383,12 +393,12 @@ body{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);us
   <span class=x id=close title="Fechar">✕</span>
  </div>
  <div class=body id=bodyw>
-  <div class=h id=chead><div class=ht>Consumo <em id=cro></em></div><span class=seg id=seg><b data-r=1h>1 h</b><b data-r=6h>6 h</b><b data-r=12h>12 h</b><b data-r=1d>1 dia</b><b data-r=7d class=on>7 dias</b><b data-r=15d>15 dias</b><b data-r=30d>30 dias</b></span></div>
+  <div class=h id=chead><div class=ht>Consumo <em id=cro></em></div><span class=seg id=seg><b data-r=1h>1 h</b><b data-r=6h>6 h</b><b data-r=12h>12 h</b><b data-r=1d>1 dia</b><b data-r=7d class=on>7 dias</b><b data-r=15d>15 dias</b><b data-r=30d>30 dias</b><b data-r=months>Meses</b></span></div>
   <div id=chart></div>
   <div class=cols>
    <div><div class=h id=mhead>Por modelo <span id=mro></span></div><div id=models></div>
     <div class=h id=hhead>Por projeto <span id=hro></span></div><div id=heat></div></div>
-   <div><div class=h id=shead>Próximas 72 horas <span>o que volta</span></div><div id=strip></div>
+   <div id=right><div class=h id=shead>Próximas 72 horas <span>o que volta</span></div><div id=strip></div>
     <div class=pair id=pair><div class=st id=swst></div><div class=st id=lost></div></div></div>
   </div>
  </div>
@@ -396,7 +406,7 @@ body{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);us
 <script>
 const $=id=>document.getElementById(id);
 const WD=['dom','seg','ter','qua','qui','sex','sáb'], DASH='—';
-const PLABEL={'1h':'última hora','6h':'últimas 6 h','12h':'últimas 12 h','1d':'último dia','7d':'últimos 7 dias','15d':'últimos 15 dias','30d':'últimos 30 dias'};
+const PLABEL={'1h':'última hora','6h':'últimas 6 h','12h':'últimas 12 h','1d':'último dia','7d':'últimos 7 dias','15d':'últimos 15 dias','30d':'últimos 30 dias','months':'por mês'};
 const SPAN={'1h':3600,'6h':21600,'12h':43200,'1d':86400,'7d':604800,'15d':1296000,'30d':2592000};
 const TICK={'1h':900,'6h':3600,'12h':10800,'1d':21600,'7d':86400,'15d':259200,'30d':432000};
 // FP2 spent steps, strongest first; text inside a segment is black on the two light steps, white on the rest
@@ -404,7 +414,7 @@ const STEPS=['#1BB5B8','#0A9396','#087A7D','#06686A','#055557','#044345'], LIGHT
 const MODEL_ROWS=6, HEAT_ROWS=6, FUEL_GAP=110;
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const num=v=>typeof v==='number'&&isFinite(v);
-const k=v=>{if(!num(v))return DASH;v=Math.max(0,v);return v>=999500?(v/1e6).toFixed(v>=9.95e6?0:1).replace('.',',')+'M':v>=1e3?Math.round(v/1e3)+'K':String(Math.round(v));};
+const k=v=>{if(!num(v))return DASH;v=Math.max(0,v);if(v>=999.5e6)return (v/1e9).toFixed(v>=9.95e9?0:1).replace('.',',')+'B';return v>=999500?(v/1e6).toFixed(v>=9.95e6?0:1).replace('.',',')+'M':v>=1e3?Math.round(v/1e3)+'K':String(Math.round(v));};
 const dec1=v=>v.toFixed(1).replace('.',',');
 const pad=n=>String(n).padStart(2,'0');
 const ts=iso=>Date.parse(iso)/1000;
@@ -418,7 +428,8 @@ function setNum(el,txt){el.textContent=txt;}
 function hover(el,enter,leave){el.addEventListener('mouseenter',enter);el.addEventListener('mouseleave',leave);}
 function niceMax(v){if(!(v>0))return 1;const e=Math.pow(10,Math.floor(Math.log10(v))),f=v/e;return (f<=1?1:f<=2?2:f<=5?5:10)*e;}
 
-let P=null, PERIOD='7d', seq=0;
+let P=null, PERIOD='7d', MONTH=null, seq=0;
+const MON=['jan','fev','mar','abr','mai','jun','jul','ago','set','out','nov','dez'];
 function empty(){const now=new Date().toISOString().slice(0,19)+'Z';
  return {period:PERIOD,pace:null,status:{word:'carregando…',level:'neutral'},caption:'',
   tiles:{nowPerMin:null,nowSpark24h:[],ratio:null,lastsHours:null,usableNowTokens:null,usable:null,accounts:null},
@@ -459,6 +470,7 @@ function spark(tile,v,n0,s0,now){
 // ---- consumption chart (FP5): past in the spent colour, what can be spent ahead in the available colour ----
 const CW=672, CH=190, CL=40, CT=22;
 function chart(p){
+ if(p.period==='months')return chartMonths(p);
  const s=p.series, step=s.step||300, past=s.past||[], fut=s.future||[], now=ts(s.now), t0=ts(s.start), t1=now+Math.max(fut.length,1)*step;
  const R=CW-4, B=CH-20, x=t=>CL+(t-t0)/(t1-t0)*(R-CL);
  const mx=niceMax(Math.max(1,...past,...fut,s.sustainable||0)*1.1), y=v=>B-(Math.max(0,v)/mx)*(B-CT);
@@ -502,6 +514,39 @@ function chart(p){
  svg.addEventListener('mouseleave',()=>{$('cro').innerHTML='';xh.setAttribute('opacity',0);dot.setAttribute('cx',-10);});
 }
 
+// ---- months ("Meses"): one bar per month; a click, or the arrows, shows the days of one month ----
+function monthsHead(p){
+ const m=p.months||{list:[],selected:null};
+ if(!m.list.length)return '';
+ if(!m.selected){const t=m.list.reduce((a,x)=>a+x.tokens,0);return `últimos ${m.list.length} meses · <b>${k(t)}</b> tokens`;}
+ const cur=m.list.find(x=>x.key===m.selected)||{tokens:0,partial:false};
+ return `<a data-k="${esc(m.prev||'')}" class="${m.prev?'':'off'}">‹</a>${esc(m.label)}<a data-k="${esc(m.next||'')}" class="${m.next?'':'off'}">›</a> · <b>${k(cur.tokens)}</b> tokens${cur.partial?' · até agora':''}`;
+}
+function setMonthsHead(p){
+ const el=$('cro');el.innerHTML=monthsHead(p);
+ el.querySelectorAll('a[data-k]').forEach(a=>a.onclick=()=>{if(a.dataset.k)load('months',a.dataset.k);});
+}
+function chartMonths(p){
+ const m=p.months||{list:[],days:[],selected:null}, sel=m.selected;
+ const items=sel?m.days.map(d=>{const dt=new Date(ts(d.start)*1000);return {v:d.tokens,lab:ddmm(dt),tip:`${WD[dt.getDay()]} ${ddmm(dt)}`,key:null};})
+  :m.list.map(x=>({v:x.tokens,lab:x.short,tip:x.label+(x.partial?' · até agora':''),key:x.key,partial:x.partial}));
+ const n=Math.max(items.length,1), R=CW-4, B=CH-20, cw=(R-CL)/n, bw=Math.max(2,Math.min(cw*0.66,48));
+ const mx=niceMax(Math.max(1,...items.map(i=>i.v))*1.1), y=v=>B-(Math.max(0,v)/mx)*(B-CT), some=items.length>0;
+ let g=[0,mx/2,mx].map(v=>`<line x1=${CL} x2=${R} y1=${y(v)} y2=${y(v)} stroke="var(--grid)" /><text x=${CL-8} y=${y(v)+3.5} text-anchor=end font-size=10.5 fill="var(--muted)">${some?k(v):''}</text>`).join('');
+ const every=n>16?Math.ceil(n/8):1;
+ items.forEach((it,i)=>{const cx=CL+(i+0.5)*cw,h=Math.max(it.v>0?2:0,B-y(it.v));
+  g+=`<rect x=${(cx-bw/2).toFixed(1)} y=${(B-h).toFixed(1)} width=${bw.toFixed(1)} height=${h.toFixed(1)} rx=3 fill="var(--spent)" opacity=${it.partial?.6:1} />`;
+  if(it.partial)g+=`<text x=${cx} y=${Math.max(CT-4,B-h-5)} text-anchor=middle font-size=10 fill="var(--ink2)">até agora</text>`;
+  if(i%every===0)g+=`<text x=${cx} y=${CH-5} text-anchor=middle font-size=10.5 fill="var(--muted)">${esc(it.lab)}</text>`;
+  g+=`<rect class=hit data-i=${i} x=${(CL+i*cw).toFixed(1)} y=${CT-4} width=${cw.toFixed(1)} height=${B-CT+4} />`;});
+ if(!some)g+=`<text x=${(CL+R)/2} y=${(CT+B)/2} text-anchor=middle font-size=11.5 fill="var(--muted)">sem histórico ainda</text>`;
+ $('chart').innerHTML=`<svg id=ac width=${CW} height=${CH}>${g}</svg><div class=lg><span><i style="background:var(--spent)"></i>${sel?'tokens por dia':'tokens por mês'}</span></div>`;
+ setMonthsHead(p);
+ $('chart').querySelectorAll('rect.hit').forEach(r=>{const it=items[+r.dataset.i];
+  hover(r,()=>{$('cro').innerHTML=`<i style="background:var(--spent)"></i>${esc(it.tip)} · <b>${k(it.v)}</b> tokens`;},()=>setMonthsHead(p));
+  if(it.key)r.onclick=()=>load('months',it.key);});
+}
+
 // ---- by model (FP6): segmented bar and list; the hovered model grows to at least 30% of the bar ----
 let segs=[], bar=null;
 function focusModel(i){if(!bar||!segs.length)return;
@@ -514,6 +559,7 @@ function modelRows(models){
  if(rows.length>MODEL_ROWS){const rest=rows.slice(MODEL_ROWS-1);rows=rows.slice(0,MODEL_ROWS-1).concat([{label:`outros (${rest.length})`,tokens:rest.reduce((a,m)=>a+m.tokens,0),share:rest.reduce((a,m)=>a+m.share,0)}]);}
  return rows;
 }
+function periodText(p){const m=p.months;return m?(m.selected?m.label:'últimos meses'):(PLABEL[p.period]||'');}
 function models(p){
  const rows=modelRows(p.models);
  const col=i=>STEPS[Math.min(i,STEPS.length-1)];
@@ -522,7 +568,7 @@ function models(p){
  const list=rows.map((m,i)=>`<div class=ml data-i=${i}><span class=sw style="background:${col(i)}"></span><span class=mn>${esc(m.label)}</span><span class=mp>${share(m.share)}</span><span class=mt>${k(m.tokens)}</span></div>`).join('')
   +'<div class="ml blank"><span class=sw></span><span class=mn>&nbsp;</span></div>'.repeat(Math.max(0,MODEL_ROWS-rows.length));
  const box=$('models');box.innerHTML=`<div class=segbar>${segHtml}</div>${list}`;
- $('mro').textContent=PLABEL[p.period]||'';
+ $('mro').textContent=periodText(p);
  segs=[...box.querySelectorAll('.segbar i[data-i]')];bar=box.querySelector('.segbar');
  box.querySelectorAll('.ml[data-i],.segbar i[data-i]').forEach(e=>hover(e,()=>focusModel(+e.dataset.i),()=>focusModel(null)));
 }
@@ -532,14 +578,16 @@ function heat(p){
  const pr=p.projects||{columns:[],rows:[]}, cols=(pr.columns||[]).map(ts), nc=Math.max(cols.length,1);
  const W=316,NM=96,END=62,gap=nc>20?1:2,cw=Math.max(1,(W-NM-END-8-gap*(nc-1))/nc);
  const dayCols=cols.length>1?cols[1]-cols[0]>=82800:false;
- const lab=j=>{const d=new Date(cols[j]*1000);return dayCols?ddmm(d):clock(d);};
+ const mon=pr.unit==='month';
+ const lab=j=>{const d=new Date(cols[j]*1000);return mon?MON[d.getMonth()]:dayCols?ddmm(d):clock(d);};
  // a column label is drawn only where it has room: every other day when the columns are narrow, none at the very end
  const head=j=>{if(!cols.length||(nc-j)*(cw+gap)<26)return '';const d=new Date(cols[j]*1000);
+  if(mon)return j%3===0?MON[d.getMonth()]:'';
   if(dayCols)return nc<=8?(cw>=22||j%2===0?WD[d.getDay()]:''):(j%(nc>20?7:4)===0?ddmm(d):'');return j%(nc>12?6:3)===0?clock(d):'';};
  const rows=(pr.rows||[]).slice(0,HEAT_ROWS);while(rows.length<HEAT_ROWS)rows.push({key:'',cells:[],tokens:0,share:0});
  const mx=Math.max(1,...rows.flatMap(r=>r.cells||[]));
  const shade=v=>!(v>0)?'var(--raised)':`rgba(10,147,150,${(0.16+0.84*Math.pow(v/mx,0.55)).toFixed(2)})`;
- $('hro').textContent=`tokens · ${PLABEL[p.period]||''}`;
+ $('hro').textContent=`tokens · ${periodText(p)}`;
  let h=`<div class=hrow style="height:14px"><span class=hn></span><span class=hc style="gap:${gap}px">${cols.map((_,j)=>`<i class=hd style="width:${cw}px">${head(j)}</i>`).join('')}</span><span class=he></span></div>`;
  h+=rows.map((r,ri)=>{const cells=cols.map((_,j)=>(r.cells||[])[j]||0);
   return `<div class=hrow data-r=${ri}><span class=hn>${esc(r.key)}</span><span class=hc style="gap:${gap}px">${cells.map((v,j)=>`<i data-j=${j} data-v=${v} style="width:${cw}px;background:${shade(v)}"></i>`).join('')}</span><span class=he>${r.key?`<b>${k(r.tokens)}</b><small>${share(r.share)||'0%'}</small>`:''}</span></div>`;}).join('');
@@ -591,14 +639,14 @@ function stats(p){
    ()=>{setNum(ls.querySelector('.num'),usd(u.usd||0));ls.querySelector('.sub').textContent=lsub;});});
 }
 
-function render(p){renderTop(p);chart(p);models(p);heat(p);strip(p);stats(p);}
+function render(p){renderTop(p);chart(p);models(p);heat(p);strip(p);stats(p);$('right').classList.toggle('off',p.period==='months');}
 function markSeg(r){for(const b of document.querySelectorAll('#seg b'))b.classList.toggle('on',b.dataset.r===r);}
 // A period change keeps the frame: the old render stays at lower opacity until the new payload arrives
-function load(r){
- PERIOD=SPAN[r]?r:'7d';markSeg(PERIOD);
+function load(r,month){
+ PERIOD=SPAN[r]||r==='months'?r:'7d';MONTH=PERIOD==='months'&&typeof month==='string'?month:null;markSeg(PERIOD);
  const mine=++seq;document.body.classList.add('stale');
  if(!window.pywebview||!pywebview.api)return;
- pywebview.api.get(PERIOD).then(p=>{if(mine!==seq)return;document.body.classList.remove('stale');
+ pywebview.api.get(PERIOD,MONTH).then(p=>{if(mine!==seq)return;document.body.classList.remove('stale');
   if(!p||p.loading||p.error){const e=empty();if(p&&p.error)e.status.word='sem dados agora';render(e);return;}
   P=p;render(p);}).catch(()=>{if(mine===seq)document.body.classList.remove('stale');});
 }
@@ -607,7 +655,7 @@ $('close').onclick=()=>{if(window.pywebview&&pywebview.api)pywebview.api.close()
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&window.pywebview&&pywebview.api)pywebview.api.close();});
 // The tray calls these: on each open (7 dias again) and after the history update that an open starts
 window.fleetOpen=()=>load('7d');
-window.fleetReload=()=>load(PERIOD);
+window.fleetReload=()=>load(PERIOD,MONTH);
 // S11: the [top, height] of each section; hover and a period change must leave it unchanged
 window.__sections=()=>['top','tiles','chead','chart','mhead','models','hhead','heat','shead','strip','pair','swst','lost']
  .map(id=>{const r=$(id).getBoundingClientRect();return [Math.round(r.top),Math.round(r.height)];});
