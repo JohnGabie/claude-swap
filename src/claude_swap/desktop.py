@@ -123,6 +123,9 @@ def card_lines(acc: AccountSnapshot, now: float) -> CardView:
     )
 
 
+_SECRET = re.compile(r"\S*@\S*|sk-ant-\S+")
+
+
 def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
 
@@ -165,6 +168,8 @@ def card_dict(acc: AccountSnapshot, now: float) -> dict:
     d["rows"] = list(d["rows"])
     d["num"] = acc.number
     d["email"] = acc.email  # the only source of a page's email (AE2); never parsed from title or tag
+    d["alias"] = acc.alias or ""  # a stored alias never holds an email; the remove dialog names the account by it
+    d["live"] = False  # set by DesktopApi.snapshot: a session-mode Claude is running on this account
     return d
 
 
@@ -224,6 +229,11 @@ class DesktopApi:
             except Exception as e:
                 return {"error": f"{type(e).__name__}: {e}"}
         cards = [card_dict(a, snap.taken_at) for a in snap.accounts]
+        for card, acc in zip(cards, snap.accounts):
+            try:
+                card["live"] = bool(self._switcher._live_session_pids(str(acc.number), acc.email))
+            except Exception:  # noqa: BLE001 - the dialog just omits the "in use" note
+                card["live"] = False
         return {"accounts": with_ranks(cards, self._balanced_rank())}
 
     def _balanced_rank(self) -> tuple:
@@ -348,8 +358,11 @@ class DesktopApi:
         return self._act(do)
 
     def remove(self, num) -> dict:
-        # The page asks for confirmation before calling this.
-        return self._act(lambda: self._switcher.remove_account(str(num), assume_yes=True))
+        # The page asks for confirmation before calling this. ``force``: the user chose to remove
+        # the account even when it is the active one or has a live session (the CLI keeps refusing).
+        res = self._act(lambda: self._switcher.remove_account(str(num), assume_yes=True, force=True))
+        res["output"] = _SECRET.sub("[account]", res.get("output", ""))  # no email or token in the page or its log
+        return res
 
     # ---- settings ------------------------------------------------------
     def get_settings(self) -> dict:

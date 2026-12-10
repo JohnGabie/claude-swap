@@ -154,6 +154,10 @@ PAGE = r"""<!doctype html>
   .dialog .field input[type=checkbox] { flex: none; }
   .row-end { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
   .btn.danger { background: var(--danger); color: #fff; }
+  .dialog .acct { display: flex; align-items: center; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .dialog .acct .what { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .dialog .acct .acts { display: flex; gap: 6px; }
+  .dialog .none { margin: 0 0 8px; }
   .btn.danger:hover { background: #ff6b70; }
 
   @keyframes spin { to { transform: rotate(360deg); } }
@@ -289,7 +293,7 @@ PAGE = r"""<!doctype html>
       log(String(e), true);
     } finally {
       document.body.classList.remove("busy");
-      refresh();
+      await refresh();
     }
   }
 
@@ -385,6 +389,29 @@ PAGE = r"""<!doctype html>
     else input = `<input name="${esc(name)}" type="number" value="${esc(value)}" min="${extra.lo}" max="${extra.hi}" step="${kind === "int" ? 1 : "any"}">`;
     return `<label class="field">${what}${input}</label>`;
   }
+  // <accounts>
+  // The Accounts section of the settings window: one row per account with a Remove button that asks first.
+  const acctName = (a) => `#${a.num}${a.alias ? " " + a.alias : ""}`;
+  function acctAsk(a) {
+    const who = esc(acctName(a));
+    if (a.active && a.live) return `Remove account ${who} (active, in use now)? The open session loses its login.`;
+    if (a.live) return `Remove account ${who} (in use by an open session)? The open session loses its login.`;
+    if (a.active) return `Remove account ${who} (active)? It leaves cswap; the Claude Code login on this machine stays.`;
+    return `Remove account ${who}? It leaves cswap.`;
+  }
+  function acctHtml(list, pending) {
+    if (!list.length) return '<p class="none">No accounts yet.</p>';
+    return list.map((a) => String(a.num) === pending
+      ? `<div class="acct ask"><span class="what">${acctAsk(a)}</span><span class="acts"><button type="button" class="btn" data-cancel-rm>Cancel</button><button type="button" class="btn danger" data-do="${esc(a.num)}">Remove</button></span></div>`
+      : `<div class="acct"><span class="what">${esc(acctName(a))}</span><button type="button" class="btn" data-rm="${esc(a.num)}">Remove</button></div>`).join("");
+  }
+  // One click asks, Cancel drops the ask, only the confirm removes: {pending, remove: number to remove or null}
+  function acctStep(pending, kind, num) {
+    if (kind === "rm") return {pending: String(num), remove: null};
+    if (kind === "do" && pending === String(num)) return {pending: null, remove: String(num)};
+    return {pending: null, remove: null};
+  }
+  // </accounts>
   $("#settings").onclick = async () => {
     const cur = await api().get_settings();
     let html = `<h2>Settings</h2><h3>Auto-switch</h3>` + cur.core.map((r) => field(
@@ -393,6 +420,7 @@ PAGE = r"""<!doctype html>
       html += `<h3>${esc(group)}</h3>` + cur.app.filter((o) => o.group === group).map((o) =>
         field("app:" + o.key, o.label, o.help, "bool", o.value)).join("");
     }
+    html += `<h3>Accounts</h3><div id="acct-list">${acctHtml(accounts, null)}</div>`;
     html += `<div class="row-end"><button type="button" class="btn" data-cancel>Cancel</button><button type="submit" class="btn primary">Save</button></div>`;
     dialog(html, async (f) => {
       const core = {}, app = {};
@@ -413,6 +441,21 @@ PAGE = r"""<!doctype html>
       log(r.output, !r.ok);
       if (!r.ok) setPanel(true);
     }, "settings");
+    const box = $("#acct-list");
+    let pending = null;
+    const paint = () => { box.innerHTML = acctHtml(accounts, pending); const c = box.querySelector("[data-cancel-rm]"); if (c) c.focus(); };
+    box.onclick = async (e) => {
+      const b = e.target.closest("[data-rm],[data-do],[data-cancel-rm]");
+      if (!b) return;
+      const kind = b.dataset.rm != null ? "rm" : b.dataset.do != null ? "do" : "cancel";
+      const step = acctStep(pending, kind, b.dataset.rm ?? b.dataset.do ?? "");
+      pending = step.pending;
+      paint();
+      if (step.remove == null) return;
+      await act("remove", step.remove);
+      await refresh();
+      paint();
+    };
   };
   $("#refresh").onclick = () => refresh();
   $("#auto").onclick = async (e) => {
