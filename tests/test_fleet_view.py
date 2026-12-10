@@ -489,3 +489,96 @@ def test_sustainable_rate_keeps_the_one_minute_floor_in_work_minutes():
     # 10 s of work time left: the floor of one minute applies.
     acc = account(1, week_reset=FRI + 10, remaining=5000, tpp=100)
     assert _sustainable([acc], FRI)["sustainable"] == pytest.approx(5000.0)
+
+
+# ---- "Meses": one bar per month, then the days of one month -------------------------------------
+
+UTC = timezone.utc
+NOW_M = datetime(2026, 12, 10, 15, 0, tzinfo=UTC).timestamp()  # 12:00 on 10 Dec in SP
+
+
+def at(y, mo, d, h=12, tz=UTC):
+    return datetime(y, mo, d, h, tzinfo=tz).timestamp()
+
+
+def months_history():
+    h = history(
+        (at(2026, 12, 9), "claude-opus-5-5", "alpha", 1000.0),
+        (at(2026, 12, 10, 14), "claude-sonnet-5-5", "beta", 500.0),
+        (at(2026, 11, 20), "claude-opus-5-5", "alpha", 4000.0),
+    )
+    # compacted days: local midnight keys (SP), one in October, one at the Oct/Nov boundary
+    sp_midnight = lambda y, m, d: str(int(datetime(y, m, d, tzinfo=SP).timestamp()))  # noqa: E731
+    h["days"] = {
+        sp_midnight(2026, 10, 15): {"m": {"claude-opus-5-5": 700.0}, "p": {"alpha": 700.0}},
+        sp_midnight(2026, 10, 31): {"m": {"claude-sonnet-5-5": 200.0}, "p": {"beta": 200.0}},
+        sp_midnight(2026, 11, 1): {"m": {"claude-sonnet-5-5": 50.0}, "p": {"beta": 50.0}},
+    }
+    return h
+
+
+def months_out(month=None, tz=SP, h=None):
+    return build_fleet({}, months_history() if h is None else h, [], NOW_M, "months", tz, month)
+
+
+def test_months_list_skips_empty_months_and_marks_the_current_one():
+    m = months_out()["months"]
+    assert [x["key"] for x in m["list"]] == ["2026-10", "2026-11", "2026-12"]  # no bar for a month with no data
+    assert [x["partial"] for x in m["list"]] == [False, False, True]
+    assert m["list"][1]["tokens"] == 4050.0 and m["selected"] is None
+    assert m["list"][2]["label"] == "dezembro de 2026"
+
+
+def test_months_keep_only_the_last_twelve_with_data():
+    h = history(*[(at(2025 + (i + 3) // 12, (i + 3) % 12 + 1, 5), "m", "p", 10.0) for i in range(15)])
+    m = months_out(h=h)["months"]["list"]
+    assert len(m) == 12 and m[-1]["key"] == "2026-06" and m[0]["key"] == "2025-07"
+
+
+def test_month_boundary_follows_the_local_zone():
+    # 31 Oct 21:00 in SP = 1 Nov 00:00 UTC. The SP day entry of 31 Oct stays in October either way.
+    h = history((at(2026, 11, 1, 1), "m", "p", 30.0))  # 31 Oct 22:00 in SP, 1 Nov 01:00 UTC
+    by_tz = {tz: {x["key"]: x["tokens"] for x in months_out(h=h, tz=tz)["months"]["list"]} for tz in (SP, UTC)}
+    assert by_tz[SP] == {"2026-10": 30.0}
+    assert by_tz[UTC] == {"2026-11": 30.0}
+
+
+def test_selected_month_switches_models_projects_and_days():
+    out = months_out("2026-11")
+    assert out["months"]["selected"] == "2026-11" and out["months"]["label"] == "novembro de 2026"
+    assert (out["months"]["prev"], out["months"]["next"]) == ("2026-10", "2026-12")
+    assert [(m["label"], m["tokens"]) for m in out["models"]] == [("Opus 5.5", 4000.0), ("Sonnet 5.5", 50.0)]
+    rows = {r["key"]: r["tokens"] for r in out["projects"]["rows"] if r["key"]}
+    assert rows == {"alpha": 4000.0, "beta": 50.0} and out["projects"]["unit"] == "day"
+    days = out["months"]["days"]
+    assert len(days) == 30 and sum(d["tokens"] for d in days) == 4050.0
+    assert days[0]["start"] == "2026-11-01T03:00:00Z" and days[0]["tokens"] == 50.0  # day entry of 1 Nov SP
+
+
+def test_current_month_runs_to_now_only():
+    out = months_out("2026-12")
+    assert len(out["months"]["days"]) == 10 and out["months"]["next"] is None
+    assert sum(m["tokens"] for m in out["models"]) == 1500.0
+
+
+def test_overview_totals_all_shown_months_with_one_project_column_per_month():
+    out = months_out()
+    assert sum(m["tokens"] for m in out["models"]) == 6450.0
+    assert out["projects"]["unit"] == "month" and len(out["projects"]["columns"]) == 3
+    alpha = next(r for r in out["projects"]["rows"] if r["key"] == "alpha")
+    assert alpha["cells"] == [700.0, 4000.0, 1000.0]
+
+
+def test_months_view_without_days_and_with_a_bad_month_key():
+    h = history((at(2026, 12, 9), "m", "p", 5.0))
+    out = months_out("../x", h=h)
+    assert out["months"]["selected"] is None and len(out["months"]["list"]) == 1
+    assert months_out("2026-09", h=h)["months"]["selected"] is None  # a month without data is not selectable
+    assert months_out(h=EMPTY)["months"]["list"] == []
+
+
+def test_months_work_in_a_dst_free_zone_and_live_periods_are_untouched():
+    out = months_out("2026-11", tz=UTC, h=history((at(2026, 11, 30, 23), "m", "p", 8.0), (at(2026, 12, 1, 0), "m", "p", 2.0)))
+    assert out["months"]["days"][-1]["tokens"] == 8.0 and sum(d["tokens"] for d in out["months"]["days"]) == 8.0
+    assert "months" not in fleet(period="30d")
+    assert "months" not in fleet(period="7d")
