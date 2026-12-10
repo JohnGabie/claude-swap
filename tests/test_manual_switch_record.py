@@ -698,7 +698,7 @@ class TestDesktopCallSite:
     def test_other_actions_do_not_record(self, tmp_path):
         api, sw = _desktop_api(tmp_path)
         sw.set_account_disabled = lambda num, disabled: None
-        sw.remove_account = lambda num, assume_yes=False: None
+        sw.remove_account = lambda num, assume_yes=False, force=False: None
         assert api.set_disabled(2, True)["ok"] is True
         assert api.remove(2)["ok"] is True
         assert not _recorded(tmp_path)
