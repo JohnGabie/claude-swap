@@ -690,9 +690,9 @@ def test_run_lines_window_api_order_of_args(tray_run):
     assert {k: got[k] for k in ("five", "week", "autoSwitch")} == {"five": 90.0, "week": 97.0, "autoSwitch": False}
     assert got["accounts"] == [
         {"num": "1", "five": 90.0, "week": 97.0, "own5": False, "ownWeek": False, "use5": 10.0, "useWeek": 5.0,
-         "email": None},
+         "email": None, "alias": "work", "active": False},
         {"num": "2", "five": 90.0, "week": 92.0, "own5": False, "ownWeek": True, "use5": 20.0, "useWeek": 10.0,
-         "email": None}]
+         "email": None, "alias": None, "active": False}]
     tray_run.ctl.settings.auto_switch = True
     assert api.get()["autoSwitch"] is True
     sets = tray_run.wake.sets
