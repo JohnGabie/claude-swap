@@ -375,3 +375,107 @@ def test_with_ranks_without_a_ranking():
     from claude_swap.desktop import with_ranks
 
     assert [c["rank"] for c in with_ranks([{"num": "1"}], ())] == [0]
+
+
+# ---- Accounts section of the settings window (remove) -----------------------
+
+import json as _json
+import re as _re
+import shutil as _shutil
+import subprocess as _subprocess
+
+import pytest as _pytest
+
+from claude_swap import desktop_page
+
+_needs_node = _pytest.mark.skipif(_shutil.which("node") is None, reason="node is not installed")
+
+
+def _acct_js() -> str:
+    m = _re.search(r"// <accounts>(.*?)// </accounts>", desktop_page.PAGE, _re.S)
+    assert m, "the Accounts block markers are missing"
+    return m.group(1)
+
+
+def _run_js(tmp_path, expr: str):
+    (tmp_path / "a.js").write_text(
+        "const esc = (s) => String(s ?? '').replace(/[&<>\"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;'}[c]));\n"
+        + _acct_js() + "\nprocess.stdout.write(JSON.stringify(" + expr + "));", encoding="utf-8")
+    run = _subprocess.run(["node", str(tmp_path / "a.js")], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
+    return _json.loads(run.stdout)
+
+
+ACCS = [{"num": "1", "alias": "work", "active": True, "live": False},
+        {"num": "2", "alias": "", "active": False, "live": True},
+        {"num": "3", "alias": "", "active": True, "live": True},
+        {"num": "4", "alias": "<b>", "active": False, "live": False}]
+
+
+@_needs_node
+def test_accounts_section_has_a_remove_button_per_account(tmp_path):
+    html = _run_js(tmp_path, f"acctHtml({_json.dumps(ACCS)}, null)")
+    assert html.count('data-rm="') == 4 and html.count(">Remove<") == 4
+    for n in "1234":
+        assert f'data-rm="{n}"' in html
+    assert "#1 work" in html and "#4 &lt;b&gt;" in html  # the alias, escaped
+    assert "@" not in html
+
+
+@_needs_node
+def test_confirm_names_the_consequence_and_cancel_comes_first(tmp_path):
+    texts = _run_js(tmp_path, f"{_json.dumps(ACCS)}.map(a => acctAsk(a))")
+    assert texts[0] == "Remove account #1 work (active)? It leaves cswap; the Claude Code login on this machine stays."
+    assert texts[1] == "Remove account #2 (in use by an open session)? The open session loses its login."
+    assert texts[2] == "Remove account #3 (active, in use now)? The open session loses its login."
+    assert texts[3] == "Remove account #4 &lt;b&gt;? It leaves cswap."
+    html = _run_js(tmp_path, f"acctHtml({_json.dumps(ACCS)}, '3')")
+    assert html.index(">Cancel<") < html.index('data-do="3"') and 'class="btn danger" data-do="3"' in html
+    assert html.count('data-rm="') == 3  # the other rows keep their button
+
+
+@_needs_node
+def test_first_click_asks_cancel_and_confirm_steps(tmp_path):
+    out = _run_js(tmp_path, "[acctStep(null, 'rm', '3'), acctStep('3', 'cancel', ''), acctStep('3', 'do', '3'),"
+                            " acctStep('3', 'rm', '2'), acctStep(null, 'do', '3')]")
+    assert out == [{"pending": "3", "remove": None}, {"pending": None, "remove": None},
+                   {"pending": None, "remove": "3"}, {"pending": "2", "remove": None},
+                   {"pending": None, "remove": None}]  # a confirm without a pending ask removes nothing
+
+
+def test_snapshot_cards_carry_alias_and_live_flag():
+    class Sw(_FakeSwitcher):
+        def _live_session_pids(self, num, email):
+            return [7] if num == "1" else []
+
+    out = _api([_acc()], switcher=Sw()).snapshot()["accounts"][0]
+    assert out["live"] is True and "alias" in out
+
+
+def test_remove_output_has_no_email_or_token():
+    class Sw(_FakeSwitcher):
+        def remove_account(self, ident, assume_yes=False, force=False):
+            print("Removed Account-2 (me@example.com) sk-ant-oat01-SECRET")
+
+    out = DesktopApi(Sw(), source=_FakeSource([])).remove("2")
+    assert out["ok"] is True and "@" not in out["output"] and "SECRET" not in out["output"]
+
+
+def test_remove_error_has_no_email():
+    class Sw(_FakeSwitcher):
+        def remove_account(self, ident, assume_yes=False, force=False):
+            raise RuntimeError("cannot remove me@example.com")
+
+    out = DesktopApi(Sw(), source=_FakeSource([])).remove("2")
+    assert out["ok"] is False and "@" not in out["output"]
+
+
+def test_desktop_remove_forces_the_shared_remove_account():
+    calls = []
+
+    class Sw(_FakeSwitcher):
+        def remove_account(self, ident, assume_yes=False, force=False):
+            calls.append((ident, assume_yes, force))
+
+    assert DesktopApi(Sw(), source=_FakeSource([])).remove(4)["ok"] is True
+    assert calls == [("4", True, True)]

@@ -1851,6 +1851,45 @@ class TestGuards:
         assert not session_dir.exists()
         assert block_real_keychain.get_password(service, account) is None
 
+    def test_remove_account_force_removes_while_live(self, seeded_switcher, temp_home):
+        # The desktop button removes any account, also one with a live session: nothing outside the
+        # account's own files (backup, config, session profile) may be touched.
+        session_dir = session_dir_for(seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL)
+        make_live(session_dir)
+        shared = temp_home / ".claude"  # what the profile links to (settings, history)
+        (shared / "projects").mkdir(parents=True, exist_ok=True)
+        (shared / "projects" / "t.jsonl").write_text("keep")
+        (shared / "settings.json").write_text("{}")
+        (shared / ".credentials.json").write_text("LIVE-LOGIN")
+        (session_dir / "projects").symlink_to(shared / "projects", target_is_directory=True)
+        (session_dir / "settings.json").symlink_to(shared / "settings.json")
+        (session_dir / "own.txt").write_text("own")
+
+        seeded_switcher.remove_account(ACCOUNT_NUM, assume_yes=True, force=True)
+
+        assert not session_dir.exists()
+        data = seeded_switcher._get_sequence_data()
+        assert ACCOUNT_NUM not in data["accounts"] and data["sequence"] == [1]
+        assert not seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
+        # the linked targets and the live login are intact
+        assert (shared / "projects" / "t.jsonl").read_text() == "keep"
+        assert (shared / "settings.json").read_text() == "{}"
+        assert (shared / ".credentials.json").read_text() == "LIVE-LOGIN"
+        # the other account is untouched
+        assert "1" in data["accounts"]
+
+    def test_remove_account_force_removes_the_active_account(self, seeded_switcher):
+        seeded_switcher.remove_account("1", assume_yes=True, force=True)
+        data = seeded_switcher._get_sequence_data()
+        assert "1" not in data["accounts"] and data["sequence"] == [2]
+        assert seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
+
+    def test_remove_account_default_still_refuses_while_live(self, seeded_switcher):
+        make_live(session_dir_for(seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL))
+        with pytest.raises(SessionError, match="live session-mode"):
+            seeded_switcher.remove_account(ACCOUNT_NUM, assume_yes=True, force=False)
+        assert ACCOUNT_NUM in seeded_switcher._get_sequence_data()["accounts"]
+
     def test_remove_account_assume_yes_skips_prompt(self, seeded_switcher, monkeypatch):
         monkeypatch.setattr(
             "builtins.input", lambda *a: pytest.fail("prompt must not be reached")

@@ -15,12 +15,11 @@ from __future__ import annotations
 
 import logging
 import math
-import re
 import threading
 
 from claude_swap import fleet_page, lines, worktime
 from claude_swap.models import AccountPolicy
-from claude_swap.pill import _alias, account_email
+from claude_swap.pill import account_email
 from claude_swap.settings import AutoSwitchSettings
 from claude_swap.tray import THRESHOLD_MAX, THRESHOLD_MIN
 
@@ -38,14 +37,6 @@ DAY_BOXES = (("Seg", "Segunda-feira"), ("Ter", "Terça-feira"), ("Qua", "Quarta-
 WRITE_FAILED = "Não foi possível salvar o limite."
 READ_FAILED = "Não foi possível ler os limites."
 CLOSE_FAILED = "Não foi possível fechar a janela."
-REMOVE_FAILED = "Não foi possível remover a conta."
-REMOVED = "Conta removida."
-_SECRET = re.compile(r"\S*@\S*|sk-ant-\S+")  # an email or a token never reaches the page
-
-
-def safe_text(text) -> str:
-    """The text of a refusal with every email and token cut out (the switcher names the account by email)."""
-    return _SECRET.sub("[conta]", str(text or "")).strip()
 
 
 def _days_text(value) -> str:
@@ -141,14 +132,10 @@ class LinesWindowApi:
 
     ``core()`` gives the core settings, ``policies()`` the account policies, ``cards()`` the tray's latest
     cards in pill order, ``auto()`` the auto-switch state. ``save_settings`` is ``DesktopApi.save_settings``;
-    ``on_close`` hides the window; ``on_saved`` asks the tray for a refresh. ``remove(num)`` is
-    ``DesktopApi.remove`` (the one remove path of the CLI: ``Switcher.remove_account``) and ``aliases()`` gives
-    ``{num: alias}``; ``remove(num)`` of the page asks for it after the page's own confirm step.
+    ``on_close`` hides the window; ``on_saved`` asks the tray for a refresh.
     """
 
-    def __init__(self, core, policies, cards, auto, save_settings, on_close, on_saved, remove=None, aliases=None):
-        self._remove = remove
-        self._aliases = aliases
+    def __init__(self, core, policies, cards, auto, save_settings, on_close, on_saved):
         self._core = core
         self._policies = policies
         self._cards = cards
@@ -162,13 +149,11 @@ class LinesWindowApi:
             core = self._core()
             policies = self._policies()
             accounts = []
-            aliases = self._aliases_now()
             for card in self._cards():
                 num = card.get("num")
                 fields = line_fields(policies.get(num) or AccountPolicy(), core.threshold, core.weekly_threshold)
                 accounts.append({"num": num, **fields, "use5": _use(card, "5h"), "useWeek": _use(card, "7d"),
-                                 "email": account_email(card.get("email")),
-                                 "alias": _alias(aliases.get(num)), "active": card.get("active") is True})
+                                 "email": account_email(card.get("email"))})
             return {"five": float(core.threshold),
                     "week": None if core.weekly_threshold is None else float(core.weekly_threshold),
                     "autoSwitch": self._auto() is True,
@@ -190,30 +175,6 @@ class LinesWindowApi:
         except Exception as e:  # noqa: BLE001 - the page shows the fixed text
             _logger.warning("lines window write failed: %s", type(e).__name__)
             return {"ok": False, "error": WRITE_FAILED}
-
-    def _aliases_now(self) -> dict:
-        try:
-            got = self._aliases() if self._aliases else {}
-            return got if isinstance(got, dict) else {}
-        except Exception as e:  # noqa: BLE001 - a row without alias is fine
-            _logger.warning("lines window aliases failed: %s", type(e).__name__)
-            return {}
-
-    def remove(self, num) -> dict:
-        """Remove one account through the shared remove path; the error text carries no email or token."""
-        try:
-            known = {str(c.get("num")) for c in self._cards()}
-            if self._remove is None or not isinstance(num, (str, int)) or str(num) not in known:
-                return {"ok": False, "error": REMOVE_FAILED}
-            res = self._remove(str(num))
-            if isinstance(res, dict) and res.get("ok") is True:
-                self._on_saved()
-                return {"ok": True, "error": None}
-            text = safe_text(res.get("output") if isinstance(res, dict) else "")
-            return {"ok": False, "error": f"{REMOVE_FAILED} {text}".strip()}
-        except Exception as e:  # noqa: BLE001 - the page shows the fixed text
-            _logger.warning("lines window remove failed: %s", type(e).__name__)
-            return {"ok": False, "error": REMOVE_FAILED}
 
     def close(self) -> dict:
         try:
@@ -319,13 +280,6 @@ input[type=range]:disabled::-webkit-slider-thumb{background:#5A6466;cursor:defau
 .chip{font:600 11px/1 system-ui,sans-serif;padding:3px 7px;border-radius:6px;white-space:nowrap;background:var(--raised);
  color:var(--muted)}
 .chip.own{background:rgba(238,155,0,.14);color:var(--warning)}
-.rm{grid-column:1/-1;display:flex;gap:6px;align-items:center;justify-content:flex-end;font-size:11.5px;color:var(--ink2)}
-.rm span{flex:1;min-width:0}
-.rm button{font:600 11px/1 system-ui,sans-serif;border:0;border-radius:6px;padding:5px 8px;cursor:pointer;background:var(--raised);
- color:var(--ink2)}
-.rm button.rmb{background:transparent;color:var(--muted);padding:2px 0}
-.rm button.rmb:hover{color:var(--critical)}
-.rm button.danger{background:var(--critical);color:var(--ink)}
 .err{color:var(--critical);font-size:11.5px;margin-top:6px}
 .err:empty{display:none}
 .foot{display:flex;justify-content:space-between;align-items:center;margin-top:8px;color:var(--muted);font-size:11.5px}
@@ -355,7 +309,7 @@ input[type=range]:disabled::-webkit-slider-thumb{background:#5A6466;cursor:defau
 <script>
 const $=id=>document.getElementById(id);
 const LMIN=__MIN__,LMAX=__MAX__,RELOAD_MS=__RELOAD_MS__;
-const FAIL='__FAIL__',FAIL_RM='__FAIL_RM__';
+const FAIL='__FAIL__';
 const s5=$('s5'),sw=$('sw'),same=$('same');
 let timer=null,held=false,waiting=null;
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -370,30 +324,19 @@ function chip(a){
 }
 // An account with an email (AE1): "#n" and the email on the first line, the use text on the second line
 const usev=a=>`<span class=v>5 h ${use(a.use5)} · sem ${use(a.useWeek)}</span>`;
-// Remover conta: one click asks (the name of the account, "Cancelar" first and focused), the second removes
-let pending=null;
-const who=a=>'#'+esc(a.num)+(a.alias?' '+esc(a.alias):'');
-const rm=a=>pending===a.num
- ?`<div class="rm ask"><span>Remover a conta ${who(a)}${a.active?' (ativa)':''}?</span><button data-cancel>Cancelar</button><button class=danger data-do="${esc(a.num)}">Remover</button></div>`
- :`<div class=rm><button class=rmb data-rm="${esc(a.num)}">Remover conta</button></div>`;
 const row=a=>a.email
- ?`<div class="acc em"><span class=n>#${esc(a.num)}</span><span class=id><span class=e title="${esc(a.email)}">${esc(a.email)}</span>${usev(a)}</span>${chip(a)}${rm(a)}</div>`
- :`<div class=acc><span class=n>#${esc(a.num)}</span>${usev(a)}${chip(a)}${rm(a)}</div>`;
+ ?`<div class="acc em"><span class=n>#${esc(a.num)}</span><span class=id><span class=e title="${esc(a.email)}">${esc(a.email)}</span>${usev(a)}</span>${chip(a)}</div>`
+ :`<div class=acc><span class=n>#${esc(a.num)}</span>${usev(a)}${chip(a)}</div>`;
 function fill(s){s.style.setProperty('--p',((Number(s.value)-LMIN)/(LMAX-LMIN)*100).toFixed(2)+'%');}
 function showFive(v){$('v5').textContent=lnum(v)+'%';$('h5').textContent='Troca quando a janela de 5 h passa de '+lnum(v)+'%.';fill(s5);}
 function showWeek(v){$('vw').textContent=lnum(v)+'%';fill(sw);}
-let last=null;
 function paint(d){
- last=d;
  const wk=d.week==null?d.five:d.week;
  s5.value=slider(d.five);showFive(d.five);
  same.checked=d.week==null;sw.disabled=d.week==null;sw.value=slider(wk);showWeek(wk);
  dayset(d.workDays).forEach((v,i)=>{wd[i].checked=v;});
  $('off').hidden=d.autoSwitch===true;
- if(!d.accounts.some(a=>a.num===pending)) pending=null;
  $('accs').innerHTML=d.accounts.map(row).join('');
- const f=pending!==null&&$('accs').querySelector&&$('accs').querySelector('[data-cancel]');
- if(f&&f.focus) f.focus();
 }
 // The work days (WD6): seven toggles; the text is the normal form of WD2 (runs of 3 or more as a-b)
 const WD=['mon','tue','wed','thu','fri','sat','sun'],wd=WD.map((_,i)=>$('wd'+i));
@@ -427,22 +370,6 @@ function write(key,value){
   ()=>{$('err').textContent=FAIL;load();});
 }
 function close(){if(bridge())pywebview.api.close();}
-function removeAccount(num){
- pending=null;
- if(!bridge()) return;
- pywebview.api.remove(num).then(r=>{$('err').textContent=r&&r.ok===true?'':(r&&typeof r.error==='string'&&r.error)||FAIL_RM;load();},
-  ()=>{$('err').textContent=FAIL_RM;load();});
-}
-function again(){if(last)paint(last);}
-function ask(num){pending=num;again();}
-$('accs').addEventListener('click',e=>{
- const t=e.target&&e.target.closest?e.target:null;
- if(!t) return;
- const b=t.closest('[data-rm]'),d=t.closest('[data-do]'),c=t.closest('[data-cancel]');
- if(b) ask(b.dataset.rm);
- else if(d) removeAccount(d.dataset.do);
- else if(c){pending=null;again();}
-});
 // A read that lands while a slider is held waits for the release (SL3): a redraw would move the thumb mid-drag.
 function release(){held=false;if(waiting){const d=waiting;waiting=null;paint(d);}}
 const letGo=()=>setTimeout(release,0); // one turn later: the slider's own change event reads its value first
@@ -466,11 +393,11 @@ wd.forEach(box=>box.addEventListener('change',()=>{
 }));
 $('reset').addEventListener('click',e=>{e.preventDefault();write('reset',null);});
 $('close').addEventListener('click',close);
-document.addEventListener('keydown',e=>{if(e.key!=='Escape')return;if(pending!==null){pending=null;again();}else close();});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')close();});
 window.linesOpen=()=>{load();clearInterval(timer);timer=setInterval(load,RELOAD_MS);};
 window.linesClosed=()=>clearInterval(timer);
 window.addEventListener('pywebviewready',load);
 </script>""".replace("__DAYS__", "".join(
     f'<label class=day title="{name}"><input type=checkbox id=wd{i}><u>{label}</u></label>'
     for i, (label, name) in enumerate(DAY_BOXES))).replace("__MIN__", str(THRESHOLD_MIN)).replace("__MAX__", str(THRESHOLD_MAX)).replace(
-    "__RELOAD_MS__", str(RELOAD_S * 1000)).replace("__FAIL__", WRITE_FAILED).replace("__FAIL_RM__", REMOVE_FAILED)
+    "__RELOAD_MS__", str(RELOAD_S * 1000)).replace("__FAIL__", WRITE_FAILED)

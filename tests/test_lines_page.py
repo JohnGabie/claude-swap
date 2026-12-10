@@ -28,10 +28,6 @@ needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="node is no
 OK = {"ok": True, "error": None}
 
 
-def RM(n: str) -> str:
-    return f'<div class=rm><button class=rmb data-rm="{n}">Remover conta</button></div>'
-
-
 def page_script() -> str:
     m = re.search(r"<script>(.*)</script>", lines_page.LINES_PAGE, re.S)
     assert m
@@ -93,13 +89,12 @@ function el(id) {
 const sync = v => ({ then(f) { return sync(f(v)); } });
 const unhandled = [];
 const reject = () => ({ then(f, g) { if (g) g(new Error('x')); else unhandled.push(1); return sync(undefined); } });
-const answers = { get: () => sync(DATA), set: () => sync({ ok: true, error: null }), close: () => sync({ ok: true, error: null }), remove: () => sync({ ok: true, error: null }) };
+const answers = { get: () => sync(DATA), set: () => sync({ ok: true, error: null }), close: () => sync({ ok: true, error: null }) };
 let DATA = null;
 const api = {
   get: (...a) => { calls.push(['get', ...a]); return answers.get(...a); },
   set: (...a) => { calls.push(['set', ...a]); return answers.set(...a); },
-  close: (...a) => { calls.push(['close', ...a]); return answers.close(...a); },
-  remove: (...a) => { calls.push(['remove', ...a]); return answers.remove(...a); } };
+  close: (...a) => { calls.push(['close', ...a]); return answers.close(...a); } };
 const ctx = vm.createContext({
   document: { getElementById: el, addEventListener(t, f) { (docL[t] = docL[t] || []).push(f); } },
   addEventListener(t, f) { (winL[t] = winL[t] || []).push(f); },
@@ -162,12 +157,12 @@ def test_page_paints_get_on_ready(tmp_path):
     assert s["same"]["checked"] is False and s["sw"]["disabled"] is False
     assert s["off"]["hidden"] is True
     assert s["accs"]["innerHTML"] == (
-        '<div class=acc><span class=n>#1</span><span class=v>5 h 12% · sem 40%</span><span class=chip>geral</span>' + RM('1') + '</div>'
-        '<div class=acc><span class=n>#2</span><span class=v>5 h – · sem –</span><span class=chip>geral</span>' + RM('2') + '</div>'
+        '<div class=acc><span class=n>#1</span><span class=v>5 h 12% · sem 40%</span><span class=chip>geral</span></div>'
+        '<div class=acc><span class=n>#2</span><span class=v>5 h – · sem –</span><span class=chip>geral</span></div>'
         '<div class=acc><span class=n>#5</span><span class=v>5 h 48% · sem 81%</span>'
-        '<span class="chip own">5 h 80 · sem 90</span>' + RM('5') + '</div>'
+        '<span class="chip own">5 h 80 · sem 90</span></div>'
         '<div class=acc><span class=n>#6</span><span class=v>5 h 44% · sem 51%</span>'
-        '<span class="chip own">sem 85</span>' + RM('6') + '</div>')
+        '<span class="chip own">sem 85</span></div>')
 
 
 @needs_node
@@ -181,9 +176,9 @@ def test_page_paints_unset_week_auto_off_and_decimals(tmp_path):
     assert s["h5"]["textContent"] == "Troca quando a janela de 5 h passa de 99,9%."
     assert s["off"]["hidden"] is False
     assert s["accs"]["innerHTML"] == ('<div class=acc><span class=n>#3</span><span class=v>5 h 7% · sem 1%</span>'
-                                      '<span class="chip own">5 h 99,9</span>' + RM('3') + '</div>'
+                                      '<span class="chip own">5 h 99,9</span></div>'
                                       '<div class=acc><span class=n>#&lt;i&gt;</span><span class=v>5 h 12% · sem 40%</span>'
-                                      '<span class=chip>geral</span>' + RM('&lt;i&gt;') + '</div>')
+                                      '<span class=chip>geral</span></div>')
 
 
 @needs_node
@@ -358,13 +353,13 @@ def test_lines_window_get_shape():
         "five": 90.0, "week": 97.0, "autoSwitch": True, "workDays": "all",
         "accounts": [
             {"num": "1", "five": 90.0, "week": 97.0, "own5": False, "ownWeek": False, "use5": 12.0, "useWeek": 40.0,
-             "email": None, "alias": None, "active": False},
+             "email": None},
             {"num": "2", "five": 85.0, "week": 97.0, "own5": True, "ownWeek": False, "use5": None, "useWeek": None,
-             "email": None, "alias": None, "active": False},
+             "email": None},
             {"num": "3", "five": 90.0, "week": 92.5, "own5": False, "ownWeek": True, "use5": 48.4, "useWeek": 81.0,
-             "email": None, "alias": None, "active": False},
+             "email": None},
             {"num": "4", "five": 80.0, "week": 93.0, "own5": True, "ownWeek": True, "use5": 10.0, "useWeek": 20.0,
-             "email": None, "alias": None, "active": False},
+             "email": None},
         ]}
     # no general weekly line: "week" is null, each account's effective weekly line is its 5-hour line
     unset = make_api(core=AutoSwitchSettings(threshold=88.0), auto=False).get()
@@ -374,7 +369,7 @@ def test_lines_window_get_shape():
     # an account the store does not know gets the general lines
     assert make_api(policies={}).get()["accounts"][3] == {
         "num": "4", "five": 90.0, "week": 97.0, "own5": False, "ownWeek": False, "use5": 10.0, "useWeek": 20.0,
-        "email": None, "alias": None, "active": False}
+        "email": None}
 
 
 def test_lines_window_get_drops_bad_use_values():
@@ -502,10 +497,10 @@ def test_window_row_has_the_email_then_the_use_then_the_chip(tmp_path):
     assert rows == (
         '<div class="acc em"><span class=n>#1</span><span class=id>'
         '<span class=e title="work@example.com">work@example.com</span><span class=v>5 h 12% · sem 40%</span></span>'
-        '<span class=chip>geral</span>' + RM('1') + '</div>'
+        '<span class=chip>geral</span></div>'
         '<div class="acc em"><span class=n>#5</span><span class=id>'
         '<span class=e title="home@example.net">home@example.net</span><span class=v>5 h 48% · sem 81%</span></span>'
-        '<span class="chip own">5 h 80 · sem 90</span>' + RM('5') + '</div>')
+        '<span class="chip own">5 h 80 · sem 90</span></div>')
     # the email column may shrink below the email width, so the ellipsis works and the chip keeps its place
     assert ".acc .id{display:flex;flex-direction:column;min-width:0}" in lines_page.LINES_PAGE
 
@@ -720,130 +715,3 @@ def test_work_days_write_error_shows_the_error_line(tmp_path):
     out = drive(tmp_path, "answers.set = () => reject(); el('wd5').checked = true; fire(el('wd5').L, 'change', {});"
                           " return state().err.textContent;")
     assert out == lines_page.WRITE_FAILED
-
-
-# ---- Remover conta: the button per account, the confirm step, the shared remove ---------------
-
-ACCS = lambda out: out["s"]["accs"]["innerHTML"]  # noqa: E731
-CLICK = "fire(el('accs').L, 'click', {target: {closest: sel => (%s) }})"
-
-
-def click_on(kind: str, num: str) -> str:
-    """A click on the account list whose target sits inside the element with the data attribute ``kind``."""
-    return CLICK % f"sel === '[data-{kind}]' ? {{dataset: {{{kind}: {json.dumps(num)}}}}} : null"
-
-
-@needs_node
-def test_every_account_row_has_a_remove_button(tmp_path):
-    rows = drive(tmp_path, "return state();")["accs"]["innerHTML"]
-    assert rows.count(">Remover conta<") == 4
-    for n in ("1", "2", "5", "6"):
-        assert RM(n) in rows
-
-
-@needs_node
-def test_first_click_asks_and_removes_nothing(tmp_path):
-    d = data(accounts=[{**account(1), "alias": "casa", "active": False}, account(2)])
-    out = drive(tmp_path, "calls.length = 0; " + click_on("rm", "1") + "; return {calls, s: state()};", d)
-    assert out["calls"] == []  # no remove, not even a read
-    html = out["s"]["accs"]["innerHTML"]
-    assert "Remover a conta #1 casa?" in html and ">Cancelar<" in html
-    assert 'class=danger data-do="1">Remover</button>' in html
-    assert html.index(">Cancelar<") < html.index(">Remover<")  # Cancelar comes first
-    assert RM("2") in html and RM("1") not in html  # the other row keeps its button
-
-
-@needs_node
-def test_active_account_confirm_says_so(tmp_path):
-    d = data(accounts=[{**account(3), "alias": None, "active": True}])
-    html = drive(tmp_path, click_on("rm", "3") + "; return state();", d)["accs"]["innerHTML"]
-    assert "Remover a conta #3 (ativa)?" in html
-
-
-@needs_node
-def test_cancel_and_escape_remove_nothing(tmp_path):
-    out = drive(tmp_path, "calls.length = 0; " + click_on("rm", "1") + "; " + click_on("cancel", "") + ";"
-                          " const a = {calls: calls.slice(), html: state().accs.innerHTML};"
-                          + click_on("rm", "2") + "; fire(docL, 'keydown', {key: 'Escape'});"
-                          " return {a, calls, html: state().accs.innerHTML};")
-    assert out["a"]["calls"] == [] and RM("1") in out["a"]["html"]
-    assert out["calls"] == [] and out["html"].count(">Remover conta<") == 4  # Escape cancels, it does not close
-
-
-@needs_node
-def test_confirm_calls_remove_with_the_number(tmp_path):
-    out = drive(tmp_path, "calls.length = 0; answers.remove = () => sync({ok: true, error: null});"
-                          + click_on("rm", "5") + "; " + click_on("do", "5") + ";"
-                          " return {calls, err: el('err').textContent};",
-                pre="")
-    assert out["calls"] == [["remove", "5"], ["get"]] and out["err"] == ""
-
-
-@needs_node
-def test_remove_error_is_shown(tmp_path):
-    out = drive(tmp_path, "answers.remove = () => sync({ok: false, error: 'Recusado.'});"
-                          + click_on("rm", "5") + "; " + click_on("do", "5") + "; return {e: el('err').textContent, h: state().accs.innerHTML};")
-    assert out["e"] == "Recusado." and RM("5") in out["h"]
-
-
-def make_remove_api(result, cards=None, aliases=None, saved=None, removed=None):
-    def remove(num):
-        if removed is not None:
-            removed.append(num)
-        if isinstance(result, Exception):
-            raise result
-        return result
-
-    return lines_page.LinesWindowApi(
-        lambda: CORE, lambda: POLICIES, lambda: [card(1), card(2)] if cards is None else cards, lambda: True,
-        lambda c, a: {"ok": True, "output": ""}, lambda: None,
-        (lambda: saved.append(1)) if saved is not None else (lambda: None), remove=remove, aliases=aliases)
-
-
-def test_remove_calls_the_shared_remove_function_and_refreshes():
-    removed, saved = [], []
-    api = make_remove_api({"ok": True, "output": "Removed Account-2 (a@b.c)"}, saved=saved, removed=removed)
-    assert api.remove("2") == {"ok": True, "error": None}
-    assert removed == ["2"] and saved == [1]
-
-
-def test_remove_unknown_account_is_refused_without_calling():
-    removed = []
-    api = make_remove_api({"ok": True, "output": ""}, removed=removed)
-    for bad in ("9", None, ["1"], {"a": 1}):
-        assert api.remove(bad) == {"ok": False, "error": lines_page.REMOVE_FAILED}
-    assert removed == []
-
-
-def test_remove_refusal_is_shown_with_no_email_or_token():
-    out = "Account-2 (me@example.com) has a live session-mode Claude instance (PID 7). sk-ant-oat01-SECRET exit it"
-    saved = []
-    got = make_remove_api({"ok": False, "output": out}, saved=saved).remove("2")
-    assert got["ok"] is False and saved == []
-    assert "@" not in got["error"] and "sk-ant" not in got["error"] and "SECRET" not in got["error"]
-    assert "live session-mode Claude instance" in got["error"]  # the reason is kept
-
-
-def test_remove_exception_gives_fixed_text_and_logs_no_email(caplog):
-    with caplog.at_level(logging.DEBUG, logger="claude-swap"):
-        got = make_remove_api(RuntimeError("me@example.com")).remove("1")
-    assert got == {"ok": False, "error": lines_page.REMOVE_FAILED}
-    assert "@" not in caplog.text
-
-
-def test_get_has_alias_and_active_for_the_confirm_text():
-    cards = [{**card(1), "active": True, "email": None}, card(2)]
-    got = make_remove_api({"ok": True}, cards=cards, aliases=lambda: {"1": "casa", "2": "not valid@x"}).get()
-    assert [(a["alias"], a["active"]) for a in got["accounts"]] == [("casa", True), (None, False)]
-
-
-def test_desktop_remove_is_the_switcher_remove_account():
-    # the button reaches Switcher.remove_account through DesktopApi.remove, the same call the CLI makes
-    calls = []
-
-    class Sw:
-        def remove_account(self, ident, assume_yes=False):
-            calls.append((ident, assume_yes))
-
-    api = desktop.DesktopApi(Sw())
-    assert api.remove("4")["ok"] is True and calls == [("4", True)]

@@ -1000,7 +1000,7 @@ class ClaudeAccountSwitcher:
         """Pre-commit clear that raises when the key still reads non-empty."""
         self._store.delete_account_credentials_strict(account_num, email)
 
-    def _delete_account_files(self, account_num: str, email: str) -> None:
+    def _delete_account_files(self, account_num: str, email: str, force: bool = False) -> None:
         """Delete all backup files for an account (credentials + config).
 
         Single chokepoint for every path that removes or displaces a slot
@@ -1009,10 +1009,16 @@ class ClaudeAccountSwitcher:
         removes the slot's session profile alongside the backups so a stale
         profile can never outlive its account.
 
+        ``force`` skips the live-session refusal (the desktop remove button): only
+        this account's own backup, config and session profile go. A link inside the
+        profile is unlinked, never followed, so ``~/.claude`` is not touched.
+
         Raises:
-            SessionError: a live session-mode instance is using this account.
+            SessionError: a live session-mode instance is using this account
+                (unless ``force``).
         """
-        self._ensure_no_live_session(account_num, email, "the operation")
+        if not force:
+            self._ensure_no_live_session(account_num, email, "the operation")
         self._delete_account_credentials(account_num, email)
         config_file = self.configs_dir / f".claude-config-{account_num}-{email}.json"
         if config_file.exists():
@@ -4735,8 +4741,11 @@ class ClaudeAccountSwitcher:
             f"{muted('[personal]')} {muted(f'(from {source_label})')}"
         )
 
-    def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
+    def remove_account(self, identifier: str, assume_yes: bool = False, force: bool = False) -> None:
         """Remove account from managed accounts.
+
+        ``force`` (the desktop button; the CLI never sets it) removes the account
+        even while a session-mode Claude is live against it.
 
         When ``assume_yes`` is True the confirmation prompt is skipped (used by
         the TUI, which collects confirmation before calling).
@@ -4795,7 +4804,8 @@ class ClaudeAccountSwitcher:
 
         # Check before the confirmation prompt (better UX); the chokepoint in
         # _delete_account_files re-checks as a safety net for all paths.
-        self._ensure_no_live_session(account_num, email, "--remove-account")
+        if not force:
+            self._ensure_no_live_session(account_num, email, "--remove-account")
 
         if str(active_account) == account_num:
             warning(f"Warning: Account-{account_num} ({email}) is currently active")
@@ -4810,7 +4820,7 @@ class ClaudeAccountSwitcher:
                 return
 
         # Remove backup files
-        self._delete_account_files(account_num, email)
+        self._delete_account_files(account_num, email, force=force)
 
         # Update sequence.json
         del data["accounts"][account_num]
