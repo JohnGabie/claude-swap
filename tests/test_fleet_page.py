@@ -404,3 +404,60 @@ def test_budget_and_mcp_do_not_import_usage_history():
     run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0, run.stderr
     assert run.stdout.strip() == "[]"
+
+
+# ---- "Meses" -----------------------------------------------------------------
+
+
+def test_meses_chip_is_last_and_the_other_chips_stay():
+    chips = re.findall(r"<b data-r=(\w+)[ >]", fleet_page.FLEET_PAGE)
+    assert chips == ["1h", "6h", "12h", "1d", "7d", "15d", "30d", "months"]
+    assert "<b data-r=months>Meses</b></span>" in fleet_page.FLEET_PAGE
+    assert "months" not in fleet_view.PERIODS  # the live ranges keep their keys
+
+
+def test_months_api_switches_models_to_the_month(fake_home):
+    home, root, projects = fake_home
+    now = time.time()
+    (projects / "p1" / "s.jsonl").write_text(
+        _log_line(now - 600, "a", "claude-opus-5-5", f"{home}/projects/guilda"), encoding="utf-8")
+    history = fleet_page.FleetHistory(root, projects)
+    history.refresh()
+    panel = fleet_page.FleetPanelApi(history, lambda: {"accounts": []}, lambda: [], lambda: None)
+    key = time.strftime("%Y-%m", time.localtime(now - 600))
+    p = panel.get("months")
+    assert p["period"] == "months" and [m["key"] for m in p["months"]["list"]] == [key]
+    assert p["months"]["selected"] is None and "months" not in panel.get("30d")
+    p = panel.get("months", key)
+    assert p["months"]["selected"] == key and [m["label"] for m in p["models"]] == ["Opus 5.5"]
+    assert p["months"]["days"] and all(set(m) == {"label", "tokens", "share"} for m in p["models"])
+    assert panel.get("months", "bad")["months"]["selected"] is None
+    assert panel.get("7d", key)["period"] == "7d"
+
+
+@needs_node
+def test_months_header_text_and_period_text(tmp_path):
+    months = {"list": [{"key": "2026-10", "tokens": 5e8, "partial": False},
+                       {"key": "2026-11", "tokens": 1.2e9, "partial": False}],
+              "selected": None, "label": None, "prev": None, "next": None}
+    got = run_page(tmp_path, "monthsHead({months:%s})" % json.dumps(months))
+    assert got == "últimos 2 meses · <b>1,7B</b> tokens"
+    months.update(selected="2026-11", label="novembro de 2026", prev="2026-10")
+    got = run_page(tmp_path, "monthsHead({months:%s})" % json.dumps(months))
+    assert "novembro de 2026" in got and "<b>1,2B</b> tokens" in got and 'data-k="2026-10"' in got
+    assert "até agora" not in got
+    months["list"][1]["partial"] = True
+    assert "até agora" in run_page(tmp_path, "monthsHead({months:%s})" % json.dumps(months))
+    assert run_page(tmp_path, "periodText({months:%s,period:'months'})" % json.dumps(months)) == "novembro de 2026"
+    assert run_page(tmp_path, "periodText({period:'7d'})") == "últimos 7 dias"
+
+
+@needs_node
+def test_months_chart_draws_without_error_for_months_days_and_nothing(tmp_path):
+    lst = [{"key": "2026-11", "short": "nov", "label": "novembro de 2026", "tokens": 4e6, "partial": False},
+           {"key": "2026-12", "short": "dez", "label": "dezembro de 2026", "tokens": 1e6, "partial": True}]
+    days = [{"start": "2026-12-0%dT03:00:00Z" % i, "tokens": 1000.0 * i} for i in range(1, 9)]
+    for months in ({"list": lst, "selected": None, "days": []}, {"list": lst, "selected": "2026-12", "days": days,
+                    "label": "dezembro de 2026", "prev": "2026-11", "next": None}, {"list": [], "selected": None, "days": []}):
+        expr = "chartMonths({period:'months',months:%s}) === undefined" % json.dumps(months)
+        assert run_page(tmp_path, expr) is True

@@ -8,6 +8,7 @@ Spec: fleet-panel-design FP3-FP9, FP12.
 from __future__ import annotations
 
 import math
+import re
 from datetime import datetime, time, timedelta, timezone, tzinfo
 
 from . import budget as budget_mod
@@ -23,6 +24,11 @@ PERIODS = {
     "15d": (1296000, 21600, 604800, 86400),
     "30d": (2592000, 43200, 604800, 86400),
 }
+MONTHS_PERIOD = "months"  # not in PERIODS: it has no span, no forecast and no live columns
+MONTHS_SHOWN = 12
+MONTH_NAMES = ("janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro",
+               "outubro", "novembro", "dezembro")
+_MONTH_KEY = re.compile(r"(\d{4})-(0[1-9]|1[0-2])\Z")
 PRICES_USD_MONTH = {"pro": 20.0, "max": 100.0, "ultra": 200.0}
 
 DAY_S = 86400
@@ -279,8 +285,8 @@ def _models(history: dict, start: float, now: float) -> list[dict]:
     ]
 
 
-def _projects(history: dict, start: float, now: float, col: int, tz) -> dict:
-    cols = _columns(int(now - start), col, now, tz)
+def _projects(history: dict, start: float, now: float, col: int, tz, cols: list[float] | None = None) -> dict:
+    cols = _columns(int(now - start), col, now, tz) if cols is None else cols
     totals = {k: v for k, v in _totals(history, start, now, "p").items() if v > 0}
     grand = sum(totals.values())
     ranked = sorted(totals, key=lambda k: (-totals[k], k))
@@ -431,15 +437,98 @@ def _unused(budget: dict, decisions: list[dict], start: float, now: float, log_s
 
 
 # ---------------------------------------------------------------------------
+# months (the "Meses" range): fine buckets plus the per-day record of usage_history
+# ---------------------------------------------------------------------------
+
+
+def _with_days(history: dict) -> dict:
+    """A history whose ``buckets`` hold the fine buckets and the day entries (summed on one key)."""
+    merged: dict = {}
+    days = history.get("days") if isinstance(history, dict) else None
+    for source in (days if isinstance(days, dict) else {}, history.get("buckets") if isinstance(history, dict) else {}):
+        for key, value in (source or {}).items():
+            if not isinstance(value, dict):
+                continue
+            into = merged.setdefault(str(key), {"m": {}, "p": {}})
+            for field in ("m", "p"):
+                for name, v in (value.get(field) or {}).items():
+                    if isinstance(v, (int, float)):
+                        into[field][name] = into[field].get(name, 0.0) + v
+    return {"buckets": merged}
+
+
+def _month_key(t: float, tz) -> str:
+    d = datetime.fromtimestamp(t, tz=tz)
+    return f"{d.year:04d}-{d.month:02d}"
+
+
+def _month_start(year: int, month: int, tz) -> float:
+    d = datetime(year, month, 1, tzinfo=tz) if tz else datetime(year, month, 1)
+    return d.timestamp()
+
+
+def _month_bounds(key: str, tz) -> tuple[float, float]:
+    y, m = int(key[:4]), int(key[5:])
+    return _month_start(y, m, tz), _month_start(y + (m == 12), m % 12 + 1, tz)
+
+
+def _month_label(key: str) -> str:
+    return f"{MONTH_NAMES[int(key[5:]) - 1]} de {key[:4]}"
+
+
+def _months(history: dict, month, now: float, tz) -> dict:
+    """The "Meses" payload; ``history`` already holds the days. Months without data are left out."""
+    tokens: dict[str, float] = {}
+    for b, bucket in _buckets(history):
+        if b < now:
+            key = _month_key(b, tz)
+            tokens[key] = tokens.get(key, 0.0) + _bucket_total(bucket)
+    keys = sorted(k for k, v in tokens.items() if v > 0)[-MONTHS_SHOWN:]
+    current = _month_key(now, tz)
+    listed = [{"key": k, "label": _month_label(k), "short": MONTH_NAMES[int(k[5:]) - 1][:3],
+               "tokens": tokens[k], "partial": k == current} for k in keys]
+    selected = month if isinstance(month, str) and _MONTH_KEY.match(month) and month in keys else None
+    out = {"list": listed, "selected": selected, "label": None, "days": [], "prev": None, "next": None}
+    if selected:
+        i = keys.index(selected)
+        out["label"] = _month_label(selected)
+        out["prev"] = keys[i - 1] if i else None
+        out["next"] = keys[i + 1] if i + 1 < len(keys) else None
+        start, end = _month_bounds(selected, tz)
+        cols = _day_starts(start, min(end, now) - 1, tz)
+        sums = [0.0] * len(cols)
+        for b, bucket in _buckets(history):
+            if start <= b < min(end, now):
+                j = _column_index(cols, b)
+                if j is not None:
+                    sums[j] += _bucket_total(bucket)
+        out["days"] = [{"start": _iso(c), "tokens": v} for c, v in zip(cols, sums)]
+    return out
+
+
+def _months_window(months: dict, now: float, tz) -> tuple[float, float, list[float]]:
+    """Window and project columns of the months view: the month, or the shown months, one column each."""
+    if months["selected"]:
+        start, end = _month_bounds(months["selected"], tz)
+        end = min(end, now)
+        return start, end, _day_starts(start, end - 1, tz)
+    keys = [m["key"] for m in months["list"]]
+    if not keys:
+        return now, now, []
+    return _month_bounds(keys[0], tz)[0], now, [_month_bounds(k, tz)[0] for k in keys]
+
+
+# ---------------------------------------------------------------------------
 # the payload
 # ---------------------------------------------------------------------------
 
 
 def build_fleet(budget: dict, history: dict, decisions: list[dict], now: float,
-                period: str = "7d", tz: tzinfo | None = None) -> dict:
-    if period not in PERIODS:
+                period: str = "7d", tz: tzinfo | None = None, month: str | None = None) -> dict:
+    by_month = period == MONTHS_PERIOD
+    if period not in PERIODS and not by_month:
         raise ValueError(f"unknown period: {period!r}")
-    span, step, forward, col = PERIODS[period]
+    span, step, forward, col = PERIODS["30d" if by_month else period]
     start = now - span
     fleet = _fleet(budget)
     pace = _num(fleet.get("paceRatio"))
@@ -479,7 +568,17 @@ def build_fleet(budget: dict, history: dict, decisions: list[dict], now: float,
     }
     decisions = [d for d in decisions if isinstance(d, dict)]
     log_since = _log_since(decisions)
+    extra: dict = {}
+    models_out = projects_out = None
+    if by_month:
+        full = _with_days(history)
+        extra["months"] = months = _months(full, month, now, tz)
+        m_start, m_end, cols = _months_window(months, now, tz)
+        models_out = _models(full, m_start, m_end)
+        projects_out = _projects(full, m_start, m_end, DAY_S, tz, cols)
+        projects_out["unit"] = "day" if months["selected"] else "month"
     return {
+        **extra,
         "period": period,
         "pace": None if pace is None else _half_up(pace * 100),
         "status": {"word": word, "level": level},
@@ -487,8 +586,8 @@ def build_fleet(budget: dict, history: dict, decisions: list[dict], now: float,
         "workDays": worktime.format_days(days),
         "tiles": tiles,
         "series": series,
-        "models": _models(history, start, now),
-        "projects": _projects(history, start, now, col, tz),
+        "models": models_out if by_month else _models(history, start, now),
+        "projects": projects_out if by_month else _projects(history, start, now, col, tz),
         "events72h": _events72h(budget, now),
         "switches": _switches(decisions, start, now, col, tz, log_since),
         "unused": _unused(budget, decisions, start, now, log_since),

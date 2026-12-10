@@ -6,6 +6,12 @@ message and request ids, the model name, the integer token counts and the
 project key (never the path) are read or stored. No message text, no path and
 no email reach the cache file.
 
+Buckets older than ``KEEP_S`` are folded into one entry per local day (``days``, same
+``m``/``p`` shape and keys, keyed by the epoch of the local midnight) and those are kept
+for ``DAYS_KEPT`` days, so the months view outlives Claude Code's own transcript cleanup.
+Totals per model and per project key are unchanged by the fold. ``days`` is an optional
+field of schema 1: a file written before it loads as an empty ``days``.
+
 File: ``<backup_root>/cache/usage_history.json``, mode 0600, atomic write.
 """
 
@@ -24,6 +30,8 @@ from claude_swap import settings, token_model, usage_log
 HISTORY_FILENAME = "usage_history.json"
 BUCKET_S = 300
 KEEP_S = 31 * 86400
+DAYS_KEPT = 400
+DAYS_KEEP_S = DAYS_KEPT * 86400
 KEYS_KEPT = 500
 SCHEMA_VERSION = 1
 OTHER_KEY = "__other__"
@@ -43,7 +51,7 @@ def _iso(ts: float) -> str:
 
 
 def _empty() -> dict:
-    return {"schemaVersion": SCHEMA_VERSION, "updatedAt": _iso(0), "files": {}, "buckets": {}}
+    return {"schemaVersion": SCHEMA_VERSION, "updatedAt": _iso(0), "files": {}, "buckets": {}, "days": {}}
 
 
 def _parts(path: str, windows: bool) -> list[str]:
@@ -106,6 +114,34 @@ def _numbers(value) -> dict:
     }
 
 
+def _clean_entries(raw: dict) -> dict:
+    out = {}
+    for key, entry in raw.items():
+        if isinstance(key, str) and key.isdigit() and isinstance(entry, dict):
+            out[key] = {"m": _numbers(entry.get("m")), "p": _numbers(entry.get("p"))}
+    return out
+
+
+def day_start(ts: float, tz=None) -> int:
+    """Epoch of the local midnight of the day that holds ``ts`` (``tz`` default: the local zone)."""
+    d = datetime.fromtimestamp(ts, tz=tz).date()
+    midnight = datetime.combine(d, datetime.min.time(), tzinfo=tz) if tz else datetime.combine(d, datetime.min.time())
+    return int(midnight.timestamp())
+
+
+def compact(history: dict, now: float, tz=None) -> None:
+    """Fold the buckets older than ``KEEP_S`` into ``days``; drop the days older than ``DAYS_KEPT``."""
+    buckets, days = history["buckets"], history.setdefault("days", {})
+    for key in [k for k in buckets if int(k) < now - KEEP_S]:
+        entry = buckets.pop(key)
+        day = days.setdefault(str(day_start(int(key), tz)), {"m": {}, "p": {}})
+        for field in ("m", "p"):
+            for name, weighted in entry[field].items():
+                day[field][name] = day[field].get(name, 0.0) + weighted
+    for key in [k for k in days if int(k) < now - DAYS_KEEP_S]:
+        del days[key]
+
+
 def load(backup_root: Path) -> dict:
     """The stored history; an empty one for a missing, bad or other-version file."""
     try:
@@ -121,16 +157,16 @@ def load(backup_root: Path) -> dict:
     for key, entry in files.items():
         if isinstance(entry, dict) and _is_int(entry.get("offset")) and isinstance(entry.get("keys"), list):
             clean_files[key] = {"offset": entry["offset"], "keys": [k for k in entry["keys"] if isinstance(k, str)]}
-    clean_buckets = {}
-    for key, entry in buckets.items():
-        if isinstance(key, str) and key.isdigit() and isinstance(entry, dict):
-            clean_buckets[key] = {"m": _numbers(entry.get("m")), "p": _numbers(entry.get("p"))}
+    clean_buckets = _clean_entries(buckets)
+    days = data.get("days")
+    clean_days = _clean_entries(days) if isinstance(days, dict) else {}
     updated = data.get("updatedAt")
     return {
         "schemaVersion": SCHEMA_VERSION,
         "updatedAt": updated if isinstance(updated, str) else _iso(0),
         "files": clean_files,
         "buckets": clean_buckets,
+        "days": clean_days,
     }
 
 
@@ -198,7 +234,7 @@ def _read_new(path: Path, entry: dict, size: int, buckets: dict, home: str, temp
     entry["offset"] += consumed
 
 
-def update(backup_root: Path, projects_dir: Path, now: float, home: str | None = None) -> dict:
+def update(backup_root: Path, projects_dir: Path, now: float, home: str | None = None, tz=None) -> dict:
     """Read the new log lines into the history, drop the old, write the file, return it."""
     history = load(backup_root)
     home = str(Path.home()) if home is None else home
@@ -223,7 +259,7 @@ def update(backup_root: Path, projects_dir: Path, now: float, home: str | None =
         if stat.st_size != entry["offset"]:
             _read_new(path, entry, stat.st_size, buckets, home, temps, cutoff)
     history["files"] = kept
-    history["buckets"] = {k: v for k, v in buckets.items() if int(k) >= cutoff}
+    compact(history, now, tz)
     history["updatedAt"] = _iso(now)
     settings.atomic_write_json(_cache_path(backup_root), history)
     return history

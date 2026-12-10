@@ -7,7 +7,7 @@ import json
 import os
 import stat
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -451,3 +451,119 @@ def test_update_reads_line_by_line_not_whole_tail(env, monkeypatch):
     hist = usage_history.update(root, projects, NOW, home=HOME)
     assert total_m(hist) == pytest.approx(50 * weight())
     assert reads == []
+
+
+# ---- long record: fine buckets fold into one entry per local day -----------------------------
+
+SP = timezone(timedelta(hours=-3))
+DAY = 86400
+
+
+def fold_fixture(now):
+    """Buckets 33, 40 and 41 days old (two of them the same SP day) plus a recent one."""
+    d = (now // DAY) * DAY
+    rows = {
+        d - 33 * DAY + 3600: ({"a": 10.0}, {"x": 10.0}),
+        d - 40 * DAY + 3600: ({"a": 5.0, "b": 7.0}, {"x": 12.0}),
+        d - 40 * DAY + 7200: ({"b": 3.0}, {"y": 3.0}),
+        d - 2 * DAY: ({"a": 1.0}, {"x": 1.0}),
+    }
+    buckets = {str(int(k)): {"m": m, "p": p} for k, (m, p) in rows.items()}
+    return {"schemaVersion": 1, "updatedAt": "x", "files": {}, "buckets": buckets, "days": {}}
+
+
+def sums(history, field):
+    out: dict = {}
+    for part in ("buckets", "days"):
+        for entry in history[part].values():
+            for k, v in entry[field].items():
+                out[k] = out.get(k, 0.0) + v
+    return out
+
+
+@pytest.mark.parametrize("tz", [None, timezone.utc, SP])
+def test_compaction_keeps_totals_per_model_and_project(tz):
+    hist = fold_fixture(NOW)
+    before = (sums(hist, "m"), sums(hist, "p"))
+    usage_history.compact(hist, NOW, tz)
+    assert (sums(hist, "m"), sums(hist, "p")) == before
+    assert len(hist["buckets"]) == 1  # only the recent one stays fine
+    assert len(hist["days"]) == 2
+    assert all(int(k) == usage_history.day_start(int(k), tz) for k in hist["days"])
+
+
+def test_compaction_is_idempotent_and_adds_into_an_existing_day():
+    hist = fold_fixture(NOW)
+    usage_history.compact(hist, NOW, SP)
+    once = json.dumps(hist, sort_keys=True)
+    usage_history.compact(hist, NOW, SP)
+    assert json.dumps(hist, sort_keys=True) == once
+    key = next(iter(hist["days"]))
+    hist["buckets"][str(int(key) + 600)] = {"m": {"a": 1.0}, "p": {"x": 1.0}}
+    before = sums(hist, "m")["a"]
+    usage_history.compact(hist, NOW + 60 * DAY, SP)
+    assert sums(hist, "m")["a"] == before
+
+
+def test_day_boundary_follows_the_zone():
+    t = datetime(2026, 10, 1, 2, 0, tzinfo=timezone.utc).timestamp()  # 23:00 on 30 Sep in SP
+    assert usage_history.day_start(t, SP) == int(datetime(2026, 9, 30, tzinfo=SP).timestamp())
+    assert usage_history.day_start(t, timezone.utc) == int(datetime(2026, 10, 1, tzinfo=timezone.utc).timestamp())
+
+
+def test_days_kept_400_and_not_401():
+    assert usage_history.DAYS_KEPT == 400
+    hist = fold_fixture(NOW)
+    d = (NOW // DAY) * DAY
+    hist["days"][str(int(d - 399 * DAY))] = {"m": {"a": 1.0}, "p": {"x": 1.0}}
+    hist["days"][str(int(d - 401 * DAY))] = {"m": {"a": 9.0}, "p": {"x": 9.0}}
+    usage_history.compact(hist, NOW, timezone.utc)
+    assert str(int(d - 399 * DAY)) in hist["days"]
+    assert str(int(d - 401 * DAY)) not in hist["days"]
+
+
+def test_update_folds_stored_buckets_and_the_file_round_trips(env):
+    root, projects = env
+    hist = fold_fixture(NOW)
+    path = cache_path(root)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(hist))
+    before = (sums(hist, "m"), sums(hist, "p"))
+    out = usage_history.update(root, projects, NOW, home=HOME, tz=SP)
+    assert (sums(out, "m"), sums(out, "p")) == before
+    assert usage_history.load(root)["days"] == out["days"]
+    assert not list(path.parent.glob("*.tmp")) and stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_old_format_file_without_days_migrates_without_loss(env):
+    root, projects = env
+    hist = fold_fixture(NOW)
+    del hist["days"]
+    path = cache_path(root)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(hist))
+    loaded = usage_history.load(root)
+    assert loaded["days"] == {} and len(loaded["buckets"]) == 4 and loaded["schemaVersion"] == 1
+    before = (sums(loaded, "m"), sums(loaded, "p"))
+    out = usage_history.update(root, projects, NOW, home=HOME, tz=SP)
+    assert (sums(out, "m"), sums(out, "p")) == before
+    assert json.loads(path.read_text())["days"]
+
+
+def test_load_drops_bad_day_entries(env):
+    root, _ = env
+    path = cache_path(root)
+    path.parent.mkdir(parents=True)
+    good = {"m": {"a": 1.0, "b": "x"}, "p": {}}
+    path.write_text(json.dumps({"schemaVersion": 1, "files": {}, "buckets": {},
+                                "days": {"100": good, "bad": good, "200": 5}}))
+    assert usage_history.load(root)["days"] == {"100": {"m": {"a": 1.0}, "p": {}}}
+
+
+def test_size_estimate_for_400_days():
+    models = [f"claude-model-{i}" for i in range(5)]
+    projects = [f"project-{i:02d}" for i in range(25)]
+    days = {str(i * DAY): {"m": {m: 123456789.123456 for m in models}, "p": {p: 123456789.123456 for p in projects}}
+            for i in range(400)}
+    size = len(json.dumps({"schemaVersion": 1, "days": days}))
+    assert size < 1_500_000  # 5 models and 25 project keys every day, worst case
