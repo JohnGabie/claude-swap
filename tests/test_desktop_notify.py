@@ -139,7 +139,8 @@ def test_local_time_uses_12h_clock():
     now = datetime.now().astimezone().replace(hour=21, minute=39, second=0, microsecond=0)
     assert local_time(now.isoformat()) == "9:39 PM"
     other = (now.replace(day=1) if now.day != 1 else now.replace(day=2)).replace(hour=0, minute=5)
-    assert local_time(other.isoformat()) == other.strftime("%b %d") + " 12:05 AM"
+    days = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    assert local_time(other.isoformat()) == f"{days[other.weekday()]} {other:%d/%m} 12:05 AM"
 
 
 def test_no_24h_clock_left():

@@ -22,6 +22,7 @@ from pathlib import Path
 from claude_swap import budget_calibrate, decision_log, fleet_view, usage_history
 from claude_swap.models import normalize_alias
 from claude_swap.pill import SQUARE_SIZE, THICKNESS
+from claude_swap.when_js import WHEN_JS
 
 _logger = logging.getLogger("claude-swap")
 
@@ -395,7 +396,7 @@ body{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);us
 </div>
 <script>
 const $=id=>document.getElementById(id);
-const WD=['dom','seg','ter','qua','qui','sex','sáb'], DASH='—';
+const DASH='—';
 const PLABEL={'1h':'última hora','6h':'últimas 6 h','12h':'últimas 12 h','1d':'último dia','7d':'últimos 7 dias','15d':'últimos 15 dias','30d':'últimos 30 dias'};
 const SPAN={'1h':3600,'6h':21600,'12h':43200,'1d':86400,'7d':604800,'15d':1296000,'30d':2592000};
 const TICK={'1h':900,'6h':3600,'12h':10800,'1d':21600,'7d':86400,'15d':259200,'30d':432000};
@@ -408,10 +409,8 @@ const k=v=>{if(!num(v))return DASH;v=Math.max(0,v);return v>=999500?(v/1e6).toFi
 const dec1=v=>v.toFixed(1).replace('.',',');
 const pad=n=>String(n).padStart(2,'0');
 const ts=iso=>Date.parse(iso)/1000;
-const clock=d=>{const h=d.getHours()%12||12;return h+':'+String(d.getMinutes()).padStart(2,'0')+' '+(d.getHours()<12?'AM':'PM');};
-const clockHour=d=>(d.getHours()%12||12)+' '+(d.getHours()<12?'AM':'PM');
-const ddmm=d=>pad(d.getDate())+'/'+pad(d.getMonth()+1);
-const when=t=>{const d=new Date(t*1000);return `${WD[d.getDay()]} ${ddmm(d)} ${clock(d)}`;};
+__WHEN_JS__
+const when=t=>whenAt(new Date(t*1000));
 const share=s=>!num(s)||s<=0?'':s<1?'<1%':Math.round(s)+'%';
 const usd=v=>v.toFixed(2).replace('.',',');
 function setNum(el,txt){el.textContent=txt;}
@@ -614,3 +613,4 @@ window.__sections=()=>['top','tiles','chead','chart','mhead','models','hhead','h
 render(empty());
 window.addEventListener('pywebviewready',()=>load(PERIOD));
 </script>"""
+FLEET_PAGE = FLEET_PAGE.replace("__WHEN_JS__", WHEN_JS)

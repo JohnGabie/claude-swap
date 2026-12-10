@@ -131,6 +131,13 @@ def test_fleet_when_shows_date_and_12h_clock(tmp_path):
 
 
 @needs_node
+def test_fleet_when_drops_the_date_for_today(tmp_path):
+    got = run_page(tmp_path, "[whenAt(new Date(2026, 10, 27, 21, 39), new Date(2026, 10, 27, 8, 0)),"
+                             " whenAt(new Date(2026, 10, 28, 0, 5), new Date(2026, 10, 27, 8, 0))]")
+    assert got == ["9:39 PM", "sáb 28/11 12:05 AM"]
+
+
+@needs_node
 def test_model_rows_six_each_seven_fold_into_outros(tmp_path):
     six = [{"label": f"M{i}", "tokens": 600 - 100 * i, "share": 10.0 + i} for i in range(6)]
     rows = run_page(tmp_path, "modelRows(%s)" % json.dumps(six))

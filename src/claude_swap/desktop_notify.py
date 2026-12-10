@@ -32,13 +32,16 @@ _WHY = {
 }
 
 
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
 def clock_text(dt: datetime) -> str:
     """A clock time as 'h:mm AM' or 'h:mm PM' (CK1): hour 1-12, no leading zero."""
     return f"{dt.hour % 12 or 12}:{dt.minute:02d} {'AM' if dt.hour < 12 else 'PM'}"
 
 
 def local_time(iso: str | None) -> str | None:
-    """'2026-10-12T21:00:00Z' -> '2:30 PM' (local), or 'Oct 13 2:30 PM' if not today."""
+    """'2026-10-12T21:00:00Z' -> '2:30 PM' (local), or 'Tue 13/10 2:30 PM' if not today."""
     if not iso:
         return None
     try:
@@ -47,7 +50,8 @@ def local_time(iso: str | None) -> str | None:
         return None
     if dt.date() == datetime.now().astimezone().date():
         return clock_text(dt)
-    return f"{dt:%b %d} {clock_text(dt)}"
+    # Same shape as the pages (when_js.WHEN_JS): weekday, dd/mm, clock
+    return f"{_WEEKDAYS[dt.weekday()]} {dt:%d/%m} {clock_text(dt)}"
 
 
 def notification_for(ev) -> tuple[str, str, str] | None:

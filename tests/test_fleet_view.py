@@ -294,6 +294,17 @@ def test_events_72h():
     ]
 
 
+def test_week_event_leftover_is_what_remains_at_the_reset_not_now():
+    # 34% is free now, but at this pace the account ends the week at 100%: nothing is left over
+    spent = account(1, week_reset=NOW + 10 * H, remaining_pct=34.0)
+    spent["sevenDay"]["projectedEndPct"] = 100.0
+    slow = account(2, week_reset=NOW + 20 * H, remaining_pct=60.0)
+    slow["sevenDay"]["projectedEndPct"] = 70.0
+    ev = fleet(budget([spent, slow]))["events72h"]
+    assert [e["text"] for e in ev] == ["conta 1 · semana renova · sobra 0% em 10 h",
+                                       "conta 2 · semana renova · sobra 30% em 20 h"]
+
+
 def poll(t, windows):
     return {"event": "poll", "ts": t, "active": {"number": 1}, "windowsPct": windows}
 

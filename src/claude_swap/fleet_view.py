@@ -325,7 +325,9 @@ def _events72h(budget: dict, now: float) -> list[dict]:
         if isinstance(seven, dict):
             at = _ts(seven.get("resetsAt"))
             if at is not None and now < at <= now + EVENTS_HORIZON_S:
-                left = _num(seven.get("remainingPct")) or 0.0
+                # What is left AT the reset: the free share now only if no projection exists
+                projected = _num(seven.get("projectedEndPct"))
+                left = _num(seven.get("remainingPct")) or 0.0 if projected is None else 100.0 - projected
                 events.append({"kind": "week", "account": num, "at": _iso(at),
                                "text": f"conta {num} · semana renova · sobra {_half_up(left)}% em {_dur(at - now)}",
                                "_t": at})

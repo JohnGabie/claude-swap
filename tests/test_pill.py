@@ -301,10 +301,18 @@ def card_text(tmp_path, item):
 
 
 @needs_node
+def test_reset_label_has_weekday_date_and_clock_unless_today(tmp_path):
+    got = run_page(tmp_path, "[whenAt(new Date(2026, 11, 15, 4, 0), new Date(2026, 11, 10, 11, 43)),"
+                             " whenAt(new Date(2026, 11, 10, 21, 39), new Date(2026, 11, 10, 11, 43)),"
+                             " when('2026-12-15T07:00:00Z')]")
+    assert got == ["ter 15/12 4:00 AM", "9:39 PM", "ter 15/12 7:00 AM"]  # the run is in UTC
+
+
+@needs_node
 def test_card_shows_the_fields_of_the_new_card(tmp_path):
     html = card_text(tmp_path, item_for())
-    for text in ("#4", "conta ativa", "Pro", "lido agora", "Sessão de 5 h", "33% usado", "volta dom 12:29 AM",
-                 "Semana", "95% usado", "fecha em 100%", "renova dom 5:59 AM", "Acaba antes de renovar",
+    for text in ("#4", "conta ativa", "Pro", "lido agora", "Sessão de 5 h", "33% usado", "volta dom 22/11 12:29 AM",
+                 "Semana", "95% usado", "fecha em 100%", "renova dom 22/11 5:59 AM", "Acaba antes de renovar",
                  "Consumo agora", "42K", "1% desta conta ≈", "1,2M"):
         assert text in html, text
     assert "@" not in card_html(tmp_path, item_for())  # never the email (FP-D4)
