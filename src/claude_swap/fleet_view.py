@@ -226,9 +226,20 @@ def square(budget: dict, history: dict, now: float) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _ends(budget: dict) -> dict:
+    """``{account: epoch}`` of each account whose subscription ends before its weekly reset: its
+    row in ``resets`` brings no quota back."""
+    rows = budget.get("resets") if isinstance(budget, dict) else None
+    return {
+        r.get("accountId"): at for r in (rows or [])
+        if isinstance(r, dict) and r.get("refillUnits") == 0 and (at := _ts(r.get("at"))) is not None
+    }
+
+
 def _week_inputs(budget: dict) -> list[tuple[float, float, float]]:
-    """(remainingTokens, tokensPerPercent, weekly reset epoch) of each account that has all three."""
-    out = []
+    """(remainingTokens, tokensPerPercent, weekly reset epoch) of each account that has all three.
+    An ending subscription gives its end and no tokens after it."""
+    out, ends = [], _ends(budget)
     for a in _accounts(budget):
         seven = a.get("sevenDay")
         if not isinstance(seven, dict):
@@ -237,7 +248,8 @@ def _week_inputs(budget: dict) -> list[tuple[float, float, float]]:
         per_pct = _num(seven.get("tokensPerPercent"))
         reset = _ts(seven.get("resetsAt"))
         if remaining is not None and per_pct is not None and reset is not None:
-            out.append((remaining, per_pct, reset))
+            end = ends.get(a.get("id"))
+            out.append((remaining, per_pct, reset) if end is None else (remaining, 0.0, end))
     return out
 
 
@@ -324,26 +336,29 @@ def _projects(history: dict, start: float, now: float, col: int, tz, cols: list[
 
 
 def _events72h(budget: dict, now: float) -> list[dict]:
-    events = []
+    events, ends = [], _ends(budget)
     for a in _accounts(budget):
         num = a.get("id")
+        end = ends.get(num)
         five = a.get("fiveHour")
         if isinstance(five, dict):
             at = _ts(five.get("resetsAt"))
             pct = _num(five.get("pct"))
-            if at is not None and now < at <= now + EVENTS_HORIZON_S and pct is not None and pct > 0:
+            back = at is not None and (end is None or at < end)
+            if back and now < at <= now + EVENTS_HORIZON_S and pct is not None and pct > 0:
                 events.append({"kind": "five", "account": num, "at": _iso(at),
                                "text": f"conta {num} · janela de 5 h volta em {_dur(at - now)}",
                                "_t": at})
         seven = a.get("sevenDay")
         if isinstance(seven, dict):
-            at = _ts(seven.get("resetsAt"))
+            at = _ts(seven.get("resetsAt")) if end is None else end
+            what = "semana renova" if end is None else "assinatura termina"
             if at is not None and now < at <= now + EVENTS_HORIZON_S:
                 # What is left AT the reset: the free share now only if no projection exists
                 projected = _num(seven.get("projectedEndPct"))
                 left = _num(seven.get("remainingPct")) or 0.0 if projected is None else 100.0 - projected
                 events.append({"kind": "week", "account": num, "at": _iso(at),
-                               "text": f"conta {num} · semana renova · sobra {_half_up(left)}% em {_dur(at - now)}",
+                               "text": f"conta {num} · {what} · sobra {_half_up(left)}% em {_dur(at - now)}",
                                "_t": at})
     events.sort(key=lambda e: e["_t"])
     for e in events:
@@ -547,6 +562,8 @@ def build_fleet(budget: dict, history: dict, decisions: list[dict], now: float,
     if used is not None and elapsed is not None:
         unit = "do tempo" if days is None else "do tempo de trabalho"
         caption += f" · {_half_up(used)}% usado com {_half_up(elapsed)}% {unit}"
+        if _num(fleet.get("bankedResetUnits")):
+            caption += ", contando os resets guardados"
 
     inputs = _week_inputs(budget)
     sustainable = _sustainable_at(inputs, now, now, days, tz)

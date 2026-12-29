@@ -10,7 +10,7 @@ import pytest
 
 from claude_swap import (
     account_records, autoswitch, balance, billing_dates, budget, budget_calibrate, cli,
-    limit_resets, mcp_server, paths, worktime,
+    fleet_view, limit_resets, mcp_server, paths, worktime,
 )
 
 TZ = timezone(timedelta(hours=-3))
@@ -152,6 +152,20 @@ def test_an_ended_account_is_no_fuel_and_no_target():
     assert 5 in balance.rank(engine_accounts(), NOW, **kw)
     assert 5 not in balance.rank(accounts, NOW, **kw)
     assert isinstance(balance.decide(accounts, 5, NOW, None, None, False, **kw), balance.SwitchTo)
+
+
+def test_the_panel_names_banked_resets_and_an_ending_subscription():
+    def panel(**kw):
+        return fleet_view.build_fleet(build(**kw), {}, [], NOW, tz=TZ)
+
+    end = {5: billing_dates.make(on="2026-12-30", renews=False)}
+    plain, banked, ending = panel(), panel(resets=ONE_EACH), panel(billing=end)
+    assert "resets guardados" not in plain["caption"]
+    assert banked["caption"].endswith("contando os resets guardados") and banked["pace"] == 86
+    week = [e["text"] for e in ending["events72h"] if e["kind"] == "week" and e["account"] == 5]
+    assert len(week) == 1 and week[0].startswith("conta 5 · assinatura termina · sobra")
+    # After the end only accounts 1, 3 and 4 bring tokens.
+    assert ending["series"]["future"][-1] < plain["series"]["future"][-1]
 
 
 # --- MCP tools ------------------------------------------------------------
