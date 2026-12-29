@@ -674,7 +674,8 @@ def run(switcher) -> int:
             lines_page.LINES_TITLE, html=lines_page.LINES_PAGE,
             js_api=lines_page.LinesWindowApi(
                 lambda: core_settings(), switcher.account_policies, lambda: list(cards),
-                lambda: settings.auto_switch, api.save_settings, lines_ui.close, wake.set),
+                lambda: settings.auto_switch, api.save_settings, lines_ui.close, wake.set,
+                lines_page.local_details(Path(switcher.backup_dir))),
             width=lines_page.LINES_W, height=lines_page.LINES_H, resizable=False,
             background_color="#000000", hidden=True,
         )
