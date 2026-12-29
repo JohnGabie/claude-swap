@@ -124,6 +124,7 @@ The weekly ones exist because weekly quota left unused at its reset is lost.
 - A cooldown (default 5 min) and a hysteresis margin stop it flip-flopping between accounts near the threshold.
 - `balanced` can switch below the threshold, but waits a cooldown between two such switches. It has two settings: `autoswitch.balancedCooldownSeconds` (default 900) and `autoswitch.balancedMargin` (default 5). A switch you make by hand (`cswap switch`, the TUI, the menu bar) also starts the cooldown; a switch forced by a full account ignores it.
 - `balanced` counts only work time: `--work-days mon-fri` (or `autoswitch.workDays`, default `all`) sets the days, and an adaptive loss guard puts first the account whose quota would expire unspent. Rules: [docs/auto-switch.md](docs/auto-switch.md#work-days).
+- Days off, half days and worked weekends go in `autoswitch.workExceptions`, or tell an agent connected to `cswap mcp`. Rules: [docs/auto-switch.md](docs/auto-switch.md#work-exceptions).
 - `--weekly-threshold 97` gives the 7-day and per-model windows their own line, so the weekly budget can run higher than the 5-hour window. `--threshold`, and any per-account threshold, then governs the 5-hour window only.
 - `--model Fable` folds that model's weekly limit into the decision, for when you hit a per-model limit before the account-wide ones. Names are the per-model rows in `cswap list` (e.g. `Fable: 100%`), matched case-insensitively.
 - Accounts with no 5-hour window (Ultra) are judged on their 7-day and `--model` windows alone.

@@ -53,12 +53,13 @@ The budget payload carries `schemaVersion` `1`. The pace fields count work time,
 | Field | Meaning |
 |---|---|
 | `fleet.workDays` | The work days in normal form (`all`, `mon-fri`, `mon,wed,fri`, ...). Added; absent from older payloads. |
+| `fleet.workExceptions` | The [work exceptions](auto-switch.md#work-exceptions) from today on, in date order: a list of `{"date": "2026-12-31", "work": "off"}`. `work` is `off`, `on` or time ranges. Empty with none. Added; absent from older payloads. |
 | `accounts[].sevenDay.elapsedPct` | The work share of the account week, in percent: the share of the work time of its week that has passed. With `all` it equals the wall-clock share. |
 | `accounts[].sevenDay.projectedEndPct` | `min(100, pct / work share)`, with the work share unrounded. |
 | `fleet.paceRatio` | Used share divided by work share over the fleet, weighted by capacity. |
 | `advice` | `can_speed_up` when `paceRatio` is below `SPEED_UP_RATIO` (0.95). `slow_down` when it is above `SLOW_DOWN_RATIO` (1.05). `ok` between the two. |
 
-The types of the fields do not change. Only their meaning becomes "of the work time", so `schemaVersion` stays `1`. The token horizons (`reachableTokens`) keep wall-clock time.
+The types of the fields do not change. Only their meaning becomes "of the work time", so `schemaVersion` stays `1`. The token horizons (`reachableTokens`) count wall-clock time, weekly rest days included, except the time that a work exception turns off. `reason` names the exceptions of the next 7 days.
 
 ## `cswap auto --json`
 
