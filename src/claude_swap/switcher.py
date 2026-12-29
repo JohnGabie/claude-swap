@@ -5939,10 +5939,21 @@ class ClaudeAccountSwitcher:
                 # once the hold lapses.
                 continue
             active_oauth = oauth.extract_oauth_data(info[5])
-            if active_oauth and oauth.is_oauth_token_expired(
-                active_oauth.get("expiresAt")
+            expires_at = active_oauth.get("expiresAt") if active_oauth else None
+            if not oauth.is_oauth_token_expired(expires_at):
+                continue
+            # A read-only pass neither fetches nor decides a failover. The test
+            # above is true from OAUTH_EXPIRY_BUFFER_MS before the expiry until
+            # the next fetch refreshes the token, so at every rotation it would
+            # hide the active account from `pace` and the budget. The stored
+            # reading stays the answer while the token is still valid, or while
+            # the reading is recent enough to act on.
+            if read_only and (
+                expires_at > now * 1000
+                or isinstance(entries[num].decision_value(), dict)
             ):
-                sentinels[num] = USAGE_TOKEN_EXPIRED
+                continue
+            sentinels[num] = USAGE_TOKEN_EXPIRED
 
         if claims:
             pre = entries

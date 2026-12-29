@@ -1621,3 +1621,51 @@ class TestBadFetchedAt:
                 "sevenDay": {"pct": 12.5, "resetsAt": "2026-11-14T09:00:00Z"},
             }
         ]
+
+
+class TestActiveTokenRotation:
+    """The active token counts as expired 5 minutes early, so that a fetch refreshes it."""
+
+    @pytest.mark.parametrize(
+        ("expires_in_s", "reading_age_s", "status"),
+        [
+            (3600, 60, "ok"),
+            (240, 60, "ok"),
+            (240, 400, "stale"),
+            (-60, 60, "ok"),
+            (-60, 400, "token_expired"),
+        ],
+    )
+    def test_a_usable_reading_is_not_hidden(
+        self, fleet: Fleet, expires_in_s, reading_age_s, status
+    ):
+        fleet.seed()
+        live = json.loads(_oauth_creds("1"))
+        live["claudeAiOauth"]["expiresAt"] = int((time.time() + expires_in_s) * 1000)
+        (fleet.home / ".claude" / ".credentials.json").write_text(json.dumps(live))
+        fleet.record_usage()
+        ids = fleet.identities()
+        fleet.switcher._usage_store._mutate(
+            {"1": ids["1"]}, ["1"],
+            lambda _n, row: row.update(fetchedAt=time.time() - reading_age_s),
+        )
+        before = fleet.hashes()
+
+        payload, _code = pace_feed.build_pace(fleet.switcher)
+
+        _assert_contract(payload)
+        assert fleet.hashes() == before
+        first = payload["accounts"][0]
+        assert first["status"] == status
+        assert ("sevenDay" in first) == (status != "token_expired")
+
+    def test_other_passes_still_report_the_expired_token(self, fleet: Fleet):
+        fleet.seed()
+        live = json.loads(_oauth_creds("1"))
+        live["claudeAiOauth"]["expiresAt"] = int((time.time() + 240) * 1000)
+        (fleet.home / ".claude" / ".credentials.json").write_text(json.dumps(live))
+        fleet.record_usage()
+
+        snapshot = fleet.switcher.accounts_snapshot(fetch=set())
+
+        assert snapshot.accounts[0].usage.sentinel == "token expired"
