@@ -1,4 +1,4 @@
-"""``cswap mcp``: a local, read-only MCP server (stdio) for planning.
+"""``cswap mcp``: a local MCP server (stdio) for planning.
 
 Tools:
 
@@ -9,13 +9,17 @@ Tools:
 - ``record_task``: one finished task of an orchestrator, tokens from the logs.
 - ``estimate_task``: cost of past tasks like this one (median, range, n).
 - ``fits``: do these tasks fit in the fuel reachable within some hours.
+- ``get_work_schedule``: the weekly work days and the dates that differ.
+- ``set_work_schedule`` / ``clear_work_schedule``: change those dates.
 
 The budget tools only read. The measurement tools append to local files
-(``tasks.jsonl``, ``measures.jsonl``) and change no account.
+(``tasks.jsonl``, ``measures.jsonl``). The schedule tools write one setting,
+``autoswitch.workExceptions``, which the balanced strategy also follows
+(see ``work_schedule``). No tool changes or switches an account.
 
 The server holds what ``cswap pace`` holds: account numbers and plan words.
 No email, no organization or account name, no token. It makes no network
-call and changes no account. It needs the ``mcp`` package:
+call. It needs the ``mcp`` package:
 ``pip install 'claude-swap[mcp]'``.
 """
 
@@ -33,7 +37,10 @@ INSTRUCTIONS = (
     "Do not create work only to spend quota. To build cost history: the controller of a "
     "task calls record_task when it ends, or measure_start and measure_stop around a "
     "piece of work; then estimate_task and fits answer planning questions. Every figure "
-    "carries a confidence word; `unknown` means there is no data yet, not zero."
+    "carries a confidence word; `unknown` means there is no data yet, not zero. "
+    "The pace counts only the time the user works. When the user says when they will or will "
+    "not work (a day off, a half day, a trip, a worked weekend), call set_work_schedule, so "
+    "the advice stops saving quota for time off. Use only dates that the user gave."
 )
 
 
@@ -156,6 +163,40 @@ def run() -> int:
             root(), tasks,
             lambda h: budget_source.current_budget(horizon_hours=(h,)), hours,
         )
+
+    from claude_swap import work_schedule
+
+    @server.tool()
+    def get_work_schedule() -> dict:
+        """The user's work schedule: the weekly work days, the dates that differ from them,
+        and today's local date and weekday (use them to resolve "tomorrow" or "Friday")."""
+        return work_schedule.get(root())
+
+    @server.tool()
+    def set_work_schedule(start_date: str, work: str, end_date: str | None = None) -> dict:
+        """Say when the user works on one date or on each date of a range. Call it when the
+        user says when they will or will not work; the pace, the advice and the automatic
+        account rotation follow it. Never invent a date: resolve relative dates to
+        YYYY-MM-DD first (get_work_schedule gives today) and ask when one is unclear.
+
+        work: "off" (no work), "on" (the full day), or local time ranges "HH:MM-HH:MM"
+        joined by "+", such as "09:00-12:00+14:00-18:00". "Until noon" is "00:00-12:00".
+        A range past midnight goes on two dates. end_date is inclusive.
+        "Back on the 4th" means that every date before the 4th is off: set the off range up
+        to the 3rd; the return date itself needs a call only when the weekly work days do
+        not include it. A date set before is replaced; other dates stay.
+
+        Returns the schedule and the advice before and after, or status "error" with the
+        reason, and then nothing changed."""
+        return work_schedule.set_dates(root(), start_date, end_date, work)
+
+    @server.tool()
+    def clear_work_schedule(start_date: str | None = None, end_date: str | None = None,
+                            everything: bool = False) -> dict:
+        """Return dates to the weekly work days: one date, a range (end_date inclusive), or
+        everything=true for all of them. Call it when the user cancels a change of plans.
+        Returns the schedule and the advice before and after, or status "error"."""
+        return work_schedule.clear(root(), start_date, end_date, everything)
 
     server.run()
     return 0
