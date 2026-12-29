@@ -88,3 +88,17 @@ def test_a_bad_file_reads_as_none_and_is_kept(tmp_path):
     with pytest.raises(ConfigError):
         bd.set_billing(tmp_path, 3, day=10)
     assert path.read_text() == before
+
+
+def test_a_year_out_of_range_is_refused_and_a_stored_one_is_safe(tmp_path):
+    for year in ("0001", "1999", "2101", "9999"):
+        with pytest.raises(ValueError):
+            bd.set_billing(tmp_path, 5, on=f"{year}-12-31", renews=False)
+    assert not (tmp_path / bd.FILENAME).exists()
+    (tmp_path / bd.FILENAME).write_text(
+        '{"schemaVersion": 1, "accounts": {"3": {"date": "0001-01-01", "renews": false},'
+        ' "4": {"date": "9999-12-31", "renews": false}, "5": {"day": 5}}}')
+    stored = bd.load(tmp_path)
+    assert bd.ends_at(stored[3]) == 0.0  # ended long ago
+    assert bd.ends_at(stored[4]) is None
+    assert bd.set_billing(tmp_path, 5, day=6)[5].day == 6

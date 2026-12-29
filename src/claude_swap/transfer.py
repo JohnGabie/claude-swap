@@ -589,7 +589,9 @@ def import_accounts(
             data["sequence"].append(int(target_num))
             data["sequence"].sort()
         data["lastUpdated"] = get_timestamp()
-        switcher._write_json(switcher.sequence_file, data)
+        # A new account must not take over the records of the slot's last owner.
+        with switcher._renumbering_records({} if existing_slot else {int(target_num): None}):
+            switcher._write_json(switcher.sequence_file, data)
 
         if is_envelope_active:
             resolved_active_slot = target_num

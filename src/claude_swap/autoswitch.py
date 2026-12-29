@@ -1973,6 +1973,12 @@ class AutoSwitchEngine:
             for num in switchable
             if num != current and num not in quarantined
         ]
+        if settings.strategy == "balanced":
+            # Here and not only in `balance`: the fallbacks rank without it.
+            billing = billing_dates.load(self.switcher.backup_dir)
+            asked_at = self.clock()
+            ends = {num: billing_dates.ends_at(billing.get(int(num))) for num in candidates}
+            candidates = [n for n in candidates if ends[n] is None or ends[n] > asked_at]
         oauth_candidates = [
             n for n in candidates if self.switcher.account_kind_for(n) != "api_key"
         ]

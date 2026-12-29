@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from claude_swap import billing_dates
 from claude_swap.autoswitch import (
     NoSwitchEvent,
     SwitchEvent,
@@ -1139,3 +1140,11 @@ class TestBalancedWorkDays:
 
     def test_the_forced_fallback_list_with_all_days(self, temp_home, utc_zone):
         assert self._forced_attempts(temp_home, 0.0) == ["3", "2", "4"]
+
+
+def test_failover_never_lands_on_an_ended_subscription(temp_home: Path):
+    h = _fleet(temp_home, "balanced")
+    ended = billing_dates.make(on="1970-01-01", renews=False)
+    billing_dates._write(h.switcher.backup_dir, {3: ended})  # 3 has the most room
+    _run(h, FAILOVER_TICKS)
+    assert [e.to_json()["to"]["number"] for e in _switches(h)] == [2]

@@ -21,6 +21,7 @@ The budget and the balanced strategy both get their figures from ``fuel_for``.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
 from collections.abc import Mapping, Sequence
@@ -32,6 +33,7 @@ from pathlib import Path
 from claude_swap import balance, billing_dates, worktime
 from claude_swap.exceptions import ConfigError, LockError
 from claude_swap.locking import FileLock
+from claude_swap.printer import warning
 from claude_swap.settings import atomic_write_json
 
 FILENAME = "limit_resets.json"
@@ -45,6 +47,8 @@ FIVE_HOURS_S = 5 * 3600.0
 KEEP_USED_S = WEEK_S + 86400.0
 # From this weekly percent on, redeeming forfeits almost nothing.
 REDEEM_AT_PCT = 95.0
+
+_logger = logging.getLogger("claude-swap")
 
 
 @dataclass(frozen=True)
@@ -207,8 +211,9 @@ def _whole_second(ts: float | None) -> float | None:
 
 
 def set_reset(root: Path, account: int, kind: str, expires_at: float | None,
-              count: int = 1, now: float | None = None) -> Book:
-    """Record ``count`` resets; replaces the entry of the same account, kind and expiry.
+              count: int = 1, now: float | None = None, *, add: bool = False) -> Book:
+    """Record ``count`` resets; replaces the entry of the same account, kind and expiry,
+    or with ``add`` raises its count.
 
     Raises ``ValueError`` for a bad value and ``ConfigError`` when the file
     is unreadable; nothing is written in either case.
@@ -221,8 +226,18 @@ def set_reset(root: Path, account: int, kind: str, expires_at: float | None,
     with _locked(root):
         book = _current(_read(root), now)
         key = (new.account, new.kind, new.expires_at)
-        kept = tuple(b for b in book.banked if (b.account, b.kind, b.expires_at) != key)
+        same = [b for b in book.banked if (b.account, b.kind, b.expires_at) == key]
+        if add:
+            total = count + sum(b.count for b in same)
+            new = replace(new, count=_int(total, "count", MAX_COUNT))
+        kept = tuple(b for b in book.banked if b not in same)
         return _write(root, replace(book, banked=(*kept, new)))
+
+
+def add_reset(root: Path, account: int, kind: str, expires_at: float | None,
+              now: float | None = None) -> Book:
+    """Record one more reset of this account, kind and expiry."""
+    return set_reset(root, account, kind, expires_at, now=now, add=True)
 
 
 def mark_used(root: Path, account: int, kind: str, redeemed_at: float | None = None,
@@ -262,6 +277,24 @@ def remove(root: Path, account: int | None = None, kind: str | None = None,
                      if (account is not None and b.account != account)
                      or (kind is not None and b.kind != kind))
         return _write(root, replace(book, banked=kept))
+
+
+@contextmanager
+def renumbered(root: Path, moves: Mapping[int, int | None]):
+    """``billing_dates.renumbered`` for this store."""
+    with _locked(root):
+        yield
+        try:
+            book = _read(root)
+            if any(r.account in moves for r in (*book.banked, *book.redeemed)):
+                def moved(rows):
+                    new = ((r, moves.get(r.account, r.account)) for r in rows)
+                    return tuple(replace(r, account=n) for r, n in new if n is not None)
+
+                _write(root, Book(moved(book.banked), moved(book.redeemed)))
+        except (OSError, ConfigError) as e:
+            _logger.error("%s was not renumbered: %s", FILENAME, e)
+            warning(f"{FILENAME} still has the old account numbers; check its records")
 
 
 # --- fuel --------------------------------------------------------------------
@@ -323,9 +356,11 @@ def account_fuel(
     """The fuel of ``account`` until ``weekly_reset``.
 
     A reset must be redeemed before it expires; the redeemed quota stays usable
-    until the normal weekly reset. What cannot pass through the 5-hour windows
-    of the work time left until then is not reachable: the reachable part is
-    ``min(n, max(0, through - weekly quota left))``.
+    until the normal weekly reset. The resets are taken in the order they expire,
+    each one when the quota is spent or at its deadline, whichever comes first.
+    What the 5-hour windows of the work time do not let through before that
+    deadline is forfeited, and what they do not let through before the weekly
+    reset is not reachable. ``reachable`` is the gain over the quota left now.
 
     ``week_pct_per_window`` is the weekly percent that a full 5-hour window
     spends (100 * fivePerPct / weekPerPct): None when it is not known, then
@@ -357,20 +392,38 @@ def account_fuel(
     if n and week_pct_per_window is None:
         reachable = None
     elif n:
-        start, through = now, 0.0
+        in_window = 0.0
         if five_reset is not None and five_reset > now:
-            start = five_reset
-            if worktime.work_seconds(now, min(five_reset, end), work_days, tz) > 0:
-                through = five_headroom_pct
-        through += spendable_seconds(start, end, work_days, tz) / FIVE_HOURS_S * window_pct
-        # A full reset also gives back the 5-hour window it is redeemed in.
-        fulls = sum(b.count for b in open_now if b.kind == "full")
-        fulls += sum(1 for r in pending if r.kind == "full")
-        through += fulls * window_pct
-        left = max(0.0, 100.0 - weekly_pct) / 100.0
-        # No windows and no limit (0 * inf) is no fuel, not NaN.
-        spend = through / 100.0 * week_pct_per_window / 100.0 if through else 0.0
-        reachable = max(0.0, min(float(n), spend - left))
+            in_window = worktime.work_seconds(now, min(five_reset, end), work_days, tz)
+
+        def quota_through(until: float) -> float:
+            """The weekly quotas that the 5-hour windows let through before ``until``."""
+            pct, start = 0.0, now
+            if five_reset is not None and five_reset > now:
+                start = five_reset
+                if in_window > 0:
+                    spent = worktime.work_seconds(now, min(until, five_reset, end), work_days, tz)
+                    pct = five_headroom_pct * spent / in_window
+            if until > start:
+                pct += spendable_seconds(start, until, work_days, tz) / FIVE_HOURS_S * window_pct
+            # No windows and no limit (0 * inf) is no fuel, not NaN.
+            return pct / 100.0 * week_pct_per_window / 100.0 if pct else 0.0
+
+        # A redemption newer than the reading keeps its place at the end.
+        queue = sorted([(_deadline(b, end), b.kind) for b in open_now for _ in range(b.count)]
+                       + [(end, r.kind) for r in pending])
+        total = quota_through(end)
+        quota = left = max(0.0, 100.0 - weekly_pct) / 100.0
+        used = refunded = 0.0
+        for deadline, kind in queue:
+            used += min(quota, max(0.0, min(total, quota_through(deadline)) - used))
+            quota = 1.0
+            # A full reset also gives back the 5-hour window it is redeemed in.
+            if kind == "full" and window_pct > 0:
+                refunded += window_pct / 100.0 * week_pct_per_window / 100.0
+        used += min(quota, max(0.0, total + refunded - used))
+        # The pace already counts the whole quota left as supply, reachable or not.
+        reachable = max(0.0, used - left)
     return Fuel(float(n), reachable, len(this_week) - len(pending))
 
 

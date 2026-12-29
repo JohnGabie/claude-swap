@@ -113,7 +113,7 @@ class Details:
     - ``billing(num)``: ``{"day": int | None, "date": ISO | None, "renews": bool | None}`` or None.
     - ``set_billing(num, day, date, renews)``; ``clear_billing(num)``.
     - ``resets()``: ``[{"account", "kind", "count", "expiresAt"}]``, expired ones left out.
-    - ``add_reset(num, kind, expires_at, count)`` sets the count of that kind and expiry (POSIX seconds
+    - ``add_reset(num, kind, expires_at)`` records one more of that kind and expiry (POSIX seconds
       or None); ``use_reset(num, kind)``; ``remove_reset(num, kind)``.
     """
 
@@ -124,7 +124,7 @@ class Details:
     set_billing: Callable[[int, int | None, str | None, bool | None], object]
     clear_billing: Callable[[int], object]
     resets: Callable[[], list[dict]]
-    add_reset: Callable[[int, str, float | None, int], object]
+    add_reset: Callable[[int, str, float | None], object]
     use_reset: Callable[[int, str], object]
     remove_reset: Callable[[int, str], object]
     now: Callable[[], float] = time.time
@@ -146,14 +146,15 @@ def local_details(root: Path) -> Details:
         set_billing=lambda num, day, on, renews: billing_dates.set_billing(root, num, day, on, renews),
         clear_billing=lambda num: billing_dates.clear_billing(root, num),
         resets=lambda: [limit_resets.entry(b) for b in limit_resets.load(root).banked],
-        add_reset=lambda num, kind, until, count: limit_resets.set_reset(root, num, kind, until, count),
+        add_reset=lambda num, kind, until: limit_resets.add_reset(root, num, kind, until),
         use_reset=lambda num, kind: limit_resets.mark_used(root, num, kind),
         remove_reset=lambda num, kind: limit_resets.remove(root, num, kind),
     )
 
 
-def typed_date(text, near: date) -> date:
-    """A typed ``dd/mm`` or ``dd/mm/yyyy``; with no year, the one that puts it nearest to ``near``."""
+def typed_date(text, near: date, *, ahead: bool = False) -> date:
+    """A typed ``dd/mm`` or ``dd/mm/yyyy``; with no year, the one that puts it nearest to ``near``,
+    or with ``ahead`` the first one from ``near`` on."""
     m = re.fullmatch(r"(\d{1,2})/(\d{1,2})(?:/(\d{4}))?", text.strip()) if isinstance(text, str) else None
     if m is None:
         raise ValueError("not a dd/mm date")
@@ -161,11 +162,13 @@ def typed_date(text, near: date) -> date:
     if m[3]:
         return date(int(m[3]), month, day)
     found = []
-    for year in (near.year - 1, near.year, near.year + 1):
+    for year in range(near.year - 1, near.year + 9):  # 8 years can pass between two 29/02
         try:
             found.append(date(year, month, day))
         except ValueError:  # 29/02 outside a leap year
             continue
+    if ahead:
+        found = [d for d in found if d >= near]
     if not found:
         raise ValueError("no such date")
     return min(found, key=lambda d: abs((d - near).days))
@@ -469,7 +472,7 @@ def _set_billing(store: Details, value: dict):
             when = billing_dates.next_date(billing_dates.make(day=int(text)), today)
             return store.set_billing(num, None, when.isoformat(), False)
         return store.set_billing(num, int(text), None, renews)
-    when = typed_date(text, today)
+    when = typed_date(text, today, ahead=True)
     if when < today and renews is not False:
         raise ValueError("a next date is not in the past")
     had = store.billing(num) or {}
@@ -484,10 +487,7 @@ def _add_reset(store: Details, value: dict):
     until = typed_expiry(value.get("until"), store.now())
     if until is not None and until <= store.now():
         raise ValueError("already expired")
-    have = sum(
-        e["count"] for e in store.resets() if (e["account"], e["kind"]) == (num, kind) and until == (
-            None if e.get("expiresAt") is None else datetime.fromisoformat(e["expiresAt"].replace("Z", "+00:00")).timestamp()))
-    return store.add_reset(num, kind, until, have + 1)
+    return store.add_reset(num, kind, until)
 
 
 # What ``set`` writes to ``Details``: the writer, and the text of a refusal.

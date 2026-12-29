@@ -88,12 +88,16 @@ def test_a_store_that_cannot_be_read_keeps_the_lines(caplog):
     ("billing", {"num": "1", "text": "12", "renews": False},  # an end needs a date: the next day 12
      ("set_billing", 1, None, "2027-01-12", False)),
     ("billing", {"num": "2", "text": "12/01", "renews": False}, ("set_billing", 2, None, "2027-01-12", False)),
+    ("billing", {"num": "2", "text": "20/12", "renews": False},  # no year: the next one, also just after it
+     ("set_billing", 2, None, "2027-12-20", False)),
+    ("billing", {"num": "2", "text": "29/02", "renews": True}, ("set_billing", 2, None, "2028-02-29", True)),
+    ("billing", {"num": "2", "text": "20/12/2026", "renews": False}, ("set_billing", 2, None, "2026-12-20", False)),
     ("billing", {"num": "2", "text": " ", "renews": None}, ("clear_billing", 2)),
     ("addReset", {"num": "2", "kind": "full", "until": "03/01"},
-     ("add_reset", 2, "full", datetime(2027, 1, 3, 23, 59).timestamp(), 1)),
-    ("addReset", {"num": "1", "kind": "full", "until": "03/01"},  # the same expiry again: one more
-     ("add_reset", 1, "full", datetime(2027, 1, 3, 23, 59).timestamp(), 2)),
-    ("addReset", {"num": "2", "kind": "weekly", "until": ""}, ("add_reset", 2, "weekly", None, 1)),
+     ("add_reset", 2, "full", datetime(2027, 1, 3, 23, 59).timestamp())),
+    ("addReset", {"num": "1", "kind": "full", "until": "03/01"},
+     ("add_reset", 1, "full", datetime(2027, 1, 3, 23, 59).timestamp())),
+    ("addReset", {"num": "2", "kind": "weekly", "until": ""}, ("add_reset", 2, "weekly", None)),
     ("useReset", {"num": "1", "kind": "full"}, ("use_reset", 1, "full")),
     ("removeReset", {"num": "1", "kind": "full"}, ("remove_reset", 1, "full")),
 ])
@@ -109,7 +113,7 @@ def test_set_writes_what_was_typed(key, value, call):
     ("addDates", {"start": "30/12", "work": "hours", "hours": "manhã"}), ("addDates", {"start": "30/12", "work": "x"}),
     ("addDates", None), ("billing", {"num": "1", "text": "32", "renews": None}),
     ("billing", {"num": "1", "text": "", "renews": False}), ("billing", {"num": "1", "text": "12", "renews": "no"}),
-    ("billing", {"num": "9", "text": "12", "renews": None}), ("billing", {"num": "1", "text": "20/12", "renews": True}),
+    ("billing", {"num": "9", "text": "12", "renews": None}), ("billing", {"num": "1", "text": "20/12/2026", "renews": True}),
     ("addReset", {"num": "1", "kind": "full", "until": "28/12"}), ("addReset", {"num": "1", "kind": "x", "until": ""}),
 ])
 def test_bad_input_writes_nothing(key, value):

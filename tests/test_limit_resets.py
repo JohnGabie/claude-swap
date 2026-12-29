@@ -177,3 +177,27 @@ def test_hint_deadline_and_action():
     assert none["action"] == "no_gain"
     assert hint(book("fable"), 96.0, None) is None
     assert lr.sort_hints([None, none, late, got]) == [got, late]
+
+
+def test_adding_counts_inside_the_store(tmp_path):
+    for count in (1, 2):
+        assert lr.add_reset(tmp_path, 5, "full", EXPIRY + 0.5, now=NOW).banked == (
+            lr.Banked(5, "full", count, EXPIRY),)
+    lr.set_reset(tmp_path, 5, "full", EXPIRY, lr.MAX_COUNT, now=NOW)
+    with pytest.raises(ValueError):
+        lr.add_reset(tmp_path, 5, "full", EXPIRY, now=NOW)
+
+
+@pytest.mark.parametrize("pct,count,later,gain", [
+    # 72 h to the weekly reset, a window is 10% of the week: 2 h before the expiry
+    # let 0.04 through and 70 h after it 1.4. The quota left at the expiry is lost.
+    (20.0, 1, 0, 0.24), (60.0, 1, 0, 0.64), (100.0, 1, 0, 1.0),
+    (20.0, 2, 0, 0.24),  # two that expire together: the second replaces an untouched quota
+    (20.0, 1, 1, 0.64),  # and one with no expiry: 0.04 + 1 + the last 0.4 of the windows
+])
+def test_the_quota_left_at_the_expiry_is_forfeited(pct, count, later, gain):
+    now = RESET - 72 * H
+    banked = [lr.Banked(5, "weekly", count, now + 2 * H)]
+    banked += [lr.Banked(5, "weekly", later, None)] if later else []
+    got = fuel(lr.Book(tuple(banked)), pct, now=now, week_pct_per_window=10.0)
+    assert got.reachable == pytest.approx(gain)

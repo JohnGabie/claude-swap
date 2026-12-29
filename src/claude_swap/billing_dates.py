@@ -24,16 +24,23 @@ from __future__ import annotations
 import calendar
 import datetime as dt
 import json
+import logging
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from claude_swap.exceptions import ConfigError, LockError
 from claude_swap.locking import FileLock
+from claude_swap.printer import warning
 from claude_swap.settings import atomic_write_json
 
 FILENAME = "billing_dates.json"
 SCHEMA_VERSION = 1
+# The years a new date may have. A stored date outside them is still read.
+YEARS = range(2000, 2101)
+
+_logger = logging.getLogger("claude-swap")
 
 
 @dataclass(frozen=True)
@@ -133,6 +140,8 @@ def set_billing(root: Path, account: int, day: int | None = None,
     ``ConfigError`` when the file is unreadable; nothing is written in either case."""
     _account(account)
     record = make(day, on, renews)
+    if record.date is not None and record.date.year not in YEARS:
+        raise ValueError(f"the year must be from {YEARS[0]} to {YEARS[-1]}")
     with _locked(root):
         return _write(root, {**_read(root), account: record})
 
@@ -145,6 +154,29 @@ def clear_billing(root: Path, account: int | None = None) -> dict[int, Billing]:
         records = _read(root)
         return _write(root, {n: b for n, b in records.items()
                              if account is not None and n != account})
+
+
+@contextmanager
+def renumbered(root: Path, moves: Mapping[int, int | None]):
+    """Hold the store while the body commits new account numbers, then apply ``moves``
+    (old number -> new number; None forgets the record).
+
+    A busy store raises ``LockError`` before the body runs. When the body raises,
+    nothing is written. A failure after the body is only reported: the new
+    numbers are already committed. The lock is a leaf: nothing else but the other
+    record store's lock may be taken inside it.
+    """
+    with _locked(root):
+        yield
+        try:
+            records = _read(root)
+            if moves.keys() & records.keys():
+                kept = {moves.get(n, n): b for n, b in records.items()}
+                kept.pop(None, None)
+                _write(root, kept)
+        except (OSError, ConfigError) as e:
+            _logger.error("%s was not renumbered: %s", FILENAME, e)
+            warning(f"{FILENAME} still has the old account numbers; check its records")
 
 
 # --- dates -------------------------------------------------------------------
@@ -177,6 +209,10 @@ def ends_at(record: Billing | None, tz: dt.tzinfo | None = None) -> float | None
     if record is None or record.renews is not False or record.date is None:
         return None
     d = record.date
+    if d.year <= 1970:  # long past; the platform may have no timestamp for it
+        return 0.0
+    if d.year > YEARS[-1]:
+        return None
     return dt.datetime(d.year, d.month, d.day, tzinfo=tz).timestamp()
 
 

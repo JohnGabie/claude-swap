@@ -11,6 +11,7 @@ import shutil
 import threading
 import sys
 import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from claude_swap.exceptions import (
     SwitchError,
     ValidationError,
 )
-from claude_swap import oauth, pace, subscription
+from claude_swap import billing_dates, limit_resets, oauth, pace, subscription
 from claude_swap.claude_locks import claude_config_lock, claude_credentials_lock
 from claude_swap.json_output import (
     SCHEMA_VERSION,
@@ -1347,7 +1348,8 @@ class ClaudeAccountSwitcher:
                 data["activeAccountNumber"] = int_a
             data["lastUpdated"] = get_timestamp()
             # The commit point: _write_json's rename publishes the swap.
-            self._write_json(self.sequence_file, data)
+            with self._renumbering_records({int_a: int_b, int_b: int_a}):
+                self._write_json(self.sequence_file, data)
         except BaseException:
             self._rollback_swap(
                 num_a, email_a, creds_a, config_a,
@@ -1382,6 +1384,22 @@ class ClaudeAccountSwitcher:
             f"Swapped slots: {num_a} ({email_a}) <-> {num_b} ({email_b})"
         )
         return num_a, num_b
+
+    @contextmanager
+    def _renumbering_records(self, moves: dict[int, int | None]):
+        """Commit ``sequence.json`` in the body; the billing dates and limit resets,
+        which are keyed by slot number, then follow ``moves`` (None forgets them)."""
+        with billing_dates.renumbered(self.backup_dir, moves), \
+                limit_resets.renumbered(self.backup_dir, moves):
+            yield
+
+    @staticmethod
+    def _record_moves(account_num: str, prior_is_same: bool, migrate_from: str | None) -> dict[int, int | None]:
+        """The ``_renumbering_records`` moves of an add: records come along from the
+        account's old slot, stay on a refresh, and never pass to a new account."""
+        if migrate_from:
+            return {int(migrate_from): int(account_num), int(account_num): None}
+        return {} if prior_is_same else {int(account_num): None}
 
     def _delete_config_backup(self, account_num: str, email: str) -> None:
         """Delete one slot key's config backup file, if present.
@@ -1787,7 +1805,8 @@ class ClaudeAccountSwitcher:
                 data["activeAccountNumber"] = int_target
             data["lastUpdated"] = get_timestamp()
             # The commit point: _write_json's rename publishes the move.
-            self._write_json(self.sequence_file, data)
+            with self._renumbering_records({int_src: int_target, int_target: None}):
+                self._write_json(self.sequence_file, data)
         except BaseException:
             # Pre-commit failure: the records still point at num_src and its
             # keys are untouched — drop any strays written under the target
@@ -4403,15 +4422,18 @@ class ClaudeAccountSwitcher:
         # record belonging to the SAME account is read: a displaced occupant's
         # lineage ends with it, and the newcomer must not inherit its state.
         carried: dict = {}
+        prior_is_same = False
         if slot is not None:
             prior = data.get("accounts", {}).get(account_num) or {}
             if (
                 prior.get("email") == current_email
                 and prior.get("organizationUuid", "") == current_org_uuid
             ):
+                prior_is_same = True
                 carried = self._carried_settings(prior)
             if migrate_from:
                 carried.update(self._carried_settings(data["accounts"][migrate_from]))
+        record_moves = self._record_moves(account_num, prior_is_same, migrate_from)
 
         if alias is not None:
             conflict = self._alias_in_use(alias, exclude_num=account_num)
@@ -4505,7 +4527,8 @@ class ClaudeAccountSwitcher:
         data["activeAccountNumber"] = int(account_num)
         data["lastUpdated"] = get_timestamp()
 
-        self._write_json(self.sequence_file, data)
+        with self._renumbering_records(record_moves):
+            self._write_json(self.sequence_file, data)
         tag = self._get_display_tag(current_email, organization_name, organization_uuid)
         self._logger.info(f"Added account {account_num}: {current_email} (org: {organization_uuid or 'personal'})")
         if migrate_from:
@@ -4677,15 +4700,18 @@ class ClaudeAccountSwitcher:
         # which rebuilds the record wholesale, and the user's settings on it
         # belong to the account rather than to the token being replaced.
         carried: dict = {}
+        prior_is_same = False
         if slot is not None:
             prior = data.get("accounts", {}).get(account_num) or {}
             if (
                 prior.get("email") == email
                 and prior.get("organizationUuid", "") == ""
             ):
+                prior_is_same = True
                 carried = self._carried_settings(prior)
             if migrate_from:
                 carried.update(self._carried_settings(data["accounts"][migrate_from]))
+        record_moves = self._record_moves(account_num, prior_is_same, migrate_from)
 
         if displace_slot:
             d_num, d_email, d_org = displace_slot
@@ -4731,7 +4757,8 @@ class ClaudeAccountSwitcher:
             data["sequence"].sort()
         data["lastUpdated"] = get_timestamp()
 
-        self._write_json(self.sequence_file, data)
+        with self._renumbering_records(record_moves):
+            self._write_json(self.sequence_file, data)
         source_label = "API key" if is_api_key else "token"
         self._logger.info(f"Added account {account_num} from {source_label}: {email}")
         if migrate_from:
@@ -4827,7 +4854,8 @@ class ClaudeAccountSwitcher:
         data["sequence"] = [n for n in data["sequence"] if n != int(account_num)]
         data["lastUpdated"] = get_timestamp()
 
-        self._write_json(self.sequence_file, data)
+        with self._renumbering_records({int(account_num): None}):
+            self._write_json(self.sequence_file, data)
         self._logger.info(f"Removed account {account_num}: {email}")
         print(f"{accent('Removed')} Account-{account_num} ({email})")
 
