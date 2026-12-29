@@ -26,8 +26,9 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
-from claude_swap import fleet_page, lines, worktime
+from claude_swap import billing_dates, fleet_page, limit_resets, lines, work_schedule, worktime
 from claude_swap.models import AccountPolicy
 from claude_swap.pill import account_email
 from claude_swap.settings import AutoSwitchSettings
@@ -127,6 +128,28 @@ class Details:
     use_reset: Callable[[int, str], object]
     remove_reset: Callable[[int, str], object]
     now: Callable[[], float] = time.time
+
+
+def local_details(root: Path) -> Details:
+    """The stores in the backup root ``root``: ``work_schedule``, ``billing_dates`` and ``limit_resets``."""
+
+    def billing(num: int) -> dict | None:
+        record = billing_dates.load(root).get(num)
+        return None if record is None else {
+            "day": record.day, "date": record.date.isoformat() if record.date else None, "renews": record.renews}
+
+    return Details(
+        schedule=lambda: work_schedule.get(root),
+        set_dates=lambda start, end, work: work_schedule.set_dates(root, start, end, work),
+        clear_dates=lambda start, end: work_schedule.clear(root, start, end),
+        billing=billing,
+        set_billing=lambda num, day, on, renews: billing_dates.set_billing(root, num, day, on, renews),
+        clear_billing=lambda num: billing_dates.clear_billing(root, num),
+        resets=lambda: [limit_resets.entry(b) for b in limit_resets.load(root).banked],
+        add_reset=lambda num, kind, until, count: limit_resets.set_reset(root, num, kind, until, count),
+        use_reset=lambda num, kind: limit_resets.mark_used(root, num, kind),
+        remove_reset=lambda num, kind: limit_resets.remove(root, num, kind),
+    )
 
 
 def typed_date(text, near: date) -> date:
@@ -434,7 +457,7 @@ def _set_billing(store: Details, value: dict):
     text, renews, num = value.get("text"), value.get("renews"), int(value["num"])
     if not isinstance(text, str) or not (renews is None or isinstance(renews, bool)):
         raise ValueError("bad subscription")
-    text = text.strip()
+    text, today = text.strip(), datetime.fromtimestamp(store.now()).date()
     if not text:
         if renews is not None:  # an answer with no date has nothing to act on
             raise ValueError("a date is missing")
@@ -442,12 +465,16 @@ def _set_billing(store: Details, value: dict):
     if text.isdecimal():
         if not 1 <= int(text) <= 31:
             raise ValueError("no such day")
+        if renews is False:  # an end needs a date: the next such day
+            when = billing_dates.next_date(billing_dates.make(day=int(text)), today)
+            return store.set_billing(num, None, when.isoformat(), False)
         return store.set_billing(num, int(text), None, renews)
-    today = datetime.fromtimestamp(store.now()).date()
     when = typed_date(text, today)
     if when < today and renews is not False:
         raise ValueError("a next date is not in the past")
-    return store.set_billing(num, None, when.isoformat(), renews)
+    had = store.billing(num) or {}
+    day = had.get("day") if had.get("date") == when.isoformat() else None  # the same date keeps its recurring day
+    return store.set_billing(num, day, when.isoformat(), renews)
 
 
 def _add_reset(store: Details, value: dict):
@@ -621,8 +648,9 @@ const LMIN=__MIN__,LMAX=__MAX__,RELOAD_MS=__RELOAD_MS__;
 const FAIL='__FAIL__';
 const s5=$('s5'),sw=$('sw'),same=$('same');
 let timer=null,held=false,waiting=null,last=null;
-// The open account, its unsaved form, and the reset that waits for a yes. An unsaved form is never redrawn.
-let open=null,dirty=false,asking=null,adding=false;
+// The open account, what is typed and not saved in its forms, and the reset that waits for a yes.
+// The periodic read does not redraw over typed text; a redraw after an action puts it back.
+let open=null,drafts={},force=false,asking=null,adding=false;
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 // A whole number has no decimal; any other value has one, with a comma ("99,9")
 const lnum=v=>{const r=Math.round(Number(v)*10)/10;return Number.isInteger(r)?String(r):r.toFixed(1).replace('.',',');};
@@ -670,6 +698,10 @@ function accounts(d){
  const more=d.accounts.some(a=>a.billing);
  $('body').className=more?'body more':'body';
  $('accs').innerHTML=d.accounts.map(a=>a.billing?full(a):row(a)).join('');
+ for(const k in drafts){
+  const f=accs.querySelector(`[data-form=${k}]`);
+  if(f) for(const n in drafts[k]) f.elements[n].value=drafts[k][n];
+ }
 }
 const dates=d=>d.exceptions.map(x=>`<div class=item><span>${esc(x.when)} <i>· ${esc(x.work)}</i></span><button type=button class=del data-start="${esc(x.start)}" data-end="${esc(x.end)}" aria-label="Remover ${esc(x.when)}" title="Remover">&#x2715;</button></div>`).join('');
 function fill(s){s.style.setProperty('--p',((Number(s.value)-LMIN)/(LMAX-LMIN)*100).toFixed(2)+'%');}
@@ -685,7 +717,7 @@ function paint(d){
  $('exs').hidden=!d.exceptions;
  if(d.exceptions) $('exl').innerHTML=dates(d);
  if(d.detailsError) $('err').textContent=d.detailsError;
- if(!dirty) accounts(d);
+ if(force||!Object.keys(drafts).length){force=false;accounts(d);}
 }
 // The work days (WD6): seven toggles; the text is the normal form of WD2 (runs of 3 or more as a-b)
 const WD=['mon','tue','wed','thu','fri','sat','sun'],wd=WD.map((_,i)=>$('wd'+i));
@@ -758,9 +790,9 @@ $('exl').addEventListener('click',e=>{
 });
 // Accounts: a click, Enter or Space opens one; its forms and buttons act on the open one
 const accs=$('accs');
-function redraw(focus){dirty=false;if(last)accounts(last);const el=focus&&accs.querySelector(focus);if(el)el.focus();}
-function toggle(num){asking=null;open=open===num?null:num;$('err').textContent='';redraw(`[data-acc="${num}"]`);}
-const saved=()=>{dirty=false;asking=null;};
+function redraw(focus){if(last)accounts(last);const el=focus&&accs.querySelector(focus);if(el)el.focus();}
+function toggle(num){asking=null;drafts={};open=open===num?null:num;$('err').textContent='';redraw(`[data-acc="${num}"]`);}
+const saved=form=>()=>{delete drafts[form];asking=null;force=true;};
 accs.addEventListener('click',e=>{
  const h=e.target.closest('[data-acc]'),b=e.target.closest('[data-do]');
  if(h) return toggle(h.dataset.acc);
@@ -768,19 +800,19 @@ accs.addEventListener('click',e=>{
  const kind=b.dataset.kind,v={num:open,kind};
  if(b.dataset.do==='used'){asking=kind;redraw('[data-do=yes]');}
  else if(b.dataset.do==='no'){asking=null;redraw(`[data-do=used][data-kind="${kind}"]`);}
- else write(b.dataset.do==='yes'?'useReset':'removeReset',v,saved);
+ else write(b.dataset.do==='yes'?'useReset':'removeReset',v,saved());
 });
 accs.addEventListener('keydown',e=>{
  const h=e.target.closest('[data-acc]');
  if(h&&(e.key==='Enter'||e.key===' ')){e.preventDefault();toggle(h.dataset.acc);}
 });
-accs.addEventListener('input',()=>{dirty=true;});
+accs.addEventListener('input',e=>{const f=e.target.form;drafts[f.dataset.form]=Object.fromEntries(new FormData(f));});
 accs.addEventListener('submit',e=>{
  e.preventDefault();
  const f=e.target.elements;
  if(e.target.dataset.form==='billing')
-  write('billing',{num:open,text:f.text.value,renews:{'true':true,'false':false}[f.renews.value]??null},saved);
- else write('addReset',{num:open,kind:f.kind.value,until:f.until.value},saved);
+  write('billing',{num:open,text:f.text.value,renews:{'true':true,'false':false}[f.renews.value]??null},saved('billing'));
+ else write('addReset',{num:open,kind:f.kind.value,until:f.until.value},saved('reset'));
 });
 $('reset').addEventListener('click',e=>{e.preventDefault();write('reset',null);});
 $('close').addEventListener('click',close);
@@ -791,7 +823,7 @@ document.addEventListener('keydown',e=>{
  else close();
 });
 window.linesOpen=()=>{load();clearInterval(timer);timer=setInterval(load,RELOAD_MS);};
-window.linesClosed=()=>{clearInterval(timer);dirty=false;open=asking=null;};
+window.linesClosed=()=>{clearInterval(timer);drafts={};open=asking=null;};
 window.addEventListener('pywebviewready',load);
 </script>""".replace("__DAYS__", "".join(
     f'<label class=day title="{name}"><input type=checkbox id=wd{i}><u>{label}</u></label>'

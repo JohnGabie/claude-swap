@@ -6,6 +6,8 @@ from datetime import date, datetime
 
 import pytest
 
+from claude_swap import billing_dates, limit_resets
+
 from claude_swap import lines_page
 from claude_swap.settings import AutoSwitchSettings
 from tests.test_lines_page import card, needs_node, run_page
@@ -83,6 +85,8 @@ def test_a_store_that_cannot_be_read_keeps_the_lines(caplog):
      ("set_dates", "2027-01-02", "2027-01-02", "08:00-12:00+14:30-18:00")),
     ("clearDates", {"start": "2026-12-31", "end": "2027-01-01"}, ("clear_dates", "2026-12-31", "2027-01-01")),
     ("billing", {"num": "1", "text": "12", "renews": True}, ("set_billing", 1, 12, None, True)),
+    ("billing", {"num": "1", "text": "12", "renews": False},  # an end needs a date: the next day 12
+     ("set_billing", 1, None, "2027-01-12", False)),
     ("billing", {"num": "2", "text": "12/01", "renews": False}, ("set_billing", 2, None, "2027-01-12", False)),
     ("billing", {"num": "2", "text": " ", "renews": None}, ("clear_billing", 2)),
     ("addReset", {"num": "2", "kind": "full", "until": "03/01"},
@@ -135,8 +139,38 @@ def test_page_opens_one_account_and_keeps_an_unsaved_form(tmp_path):
     hit = "({closest:q=>q==='[data-acc]'?{dataset:{acc:'1'}}:null})"
     expr = f"""(()=>{{ els.accs.querySelector=()=>null; ready({data});
       const shut=els.accs.innerHTML; fire(els.accs.L,'click',{{target:{hit}}}); const opened=els.accs.innerHTML;
-      fire(els.accs.L,'input'); els.accs.innerHTML='typing'; window.linesOpen(); return [shut,opened,els.accs.innerHTML]; }})()"""
-    shut, opened, typing = run_page(tmp_path, expr)
+      fire(els.accs.L,'input',{{target:{{form:{{dataset:{{form:'billing'}}}}}}}}); els.accs.innerHTML='typing'; window.linesOpen(); return [shut,opened,els.accs.innerHTML]; }})()"""
+    shut, opened, typing = run_page(tmp_path, expr, "ctx.FormData=function(){return new Map();}")
     assert "acaba dia 12 · 1 reset guardado" in shut and "<form" not in shut
     assert opened.count("aria-expanded=true") == 1 and opened.count('data-form="billing"') + opened.count("data-form=billing") == 1
     assert typing == "typing"  # the periodic read does not redraw over typed text
+
+
+def test_the_window_writes_the_real_stores(tmp_path, monkeypatch):
+    from claude_swap import work_schedule
+
+    monkeypatch.setattr(work_schedule, "_advice", lambda now: {})
+    day = date.fromordinal(date.today().toordinal() + 3)
+    typed, until = day.strftime("%d/%m/%Y"), datetime(day.year, day.month, day.day, 23, 59).timestamp()
+    api = lines_page.LinesWindowApi(
+        AutoSwitchSettings, dict, lambda: [card(1)], lambda: True, lambda core, app: {"ok": True},
+        lambda: None, lambda: None, lines_page.local_details(tmp_path))
+    assert api.set("addDates", {"start": typed, "end": "", "work": "hours", "hours": "até 12h"}) == OK
+    assert api.set("billing", {"num": "1", "text": typed, "renews": False}) == OK
+    assert api.set("addReset", {"num": "1", "kind": "full", "until": typed}) == OK
+    assert api.set("addReset", {"num": "1", "kind": "full", "until": typed}) == OK
+    got = api.get()
+    assert [(e["start"], e["work"]) for e in got["exceptions"]] == [(day.isoformat(), "até 12:00")]
+    assert got["accounts"][0]["billing"] == {"text": typed, "renews": False}
+    assert [r["count"] for r in got["accounts"][0]["resets"]] == [2]
+    assert billing_dates.load(tmp_path)[1].date == day
+    assert limit_resets.load(tmp_path).banked[0].expires_at == until
+    assert api.set("useReset", {"num": "1", "kind": "full"}) == OK
+    assert limit_resets.load(tmp_path).banked[0].count == 1
+    assert api.set("removeReset", {"num": "1", "kind": "full"}) == OK
+    assert api.set("useReset", {"num": "1", "kind": "full"}) == {"ok": False, "error": lines_page.USED_FAILED}
+    assert api.set("clearDates", {"start": day.isoformat(), "end": day.isoformat()}) == OK
+    assert api.set("billing", {"num": "1", "text": "", "renews": None}) == OK
+    got = api.get()
+    assert got["exceptions"] == [] and got["accounts"][0]["resets"] == []
+    assert got["accounts"][0]["billing"] == {"text": "", "renews": None}
