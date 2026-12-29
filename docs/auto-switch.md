@@ -24,12 +24,32 @@ The `balanced` strategy counts only work time: the seconds that fall on a work d
 - **Work share.** The work share of an account is the share of the work time of its week that has passed. The week of an account is the 168 hours before its next weekly reset. The balanced strategy uses the work share in place of the wall-clock share. When the remaining work time is 0 and the reset is still ahead, the work share is 1.
 - **Rest-time use.** Use on a rest day counts as usual. Each tick recomputes the work share, the pace, the needs and the deficits, so the engine recalculates when you work on a rest day.
 
+## Work exceptions
+
+Dates that differ from the work days: a day off, a half day, a worked Saturday. Set with `cswap config set autoswitch.workExceptions 2026-12-30=00:00-12:00,2026-12-31=off`, or with the MCP tools below. `cswap config unset autoswitch.workExceptions` removes them all. `--work-days` replaces only the weekly pattern; the exceptions still apply.
+
+- **Forms.** `DATE=WORK`, joined by `,`. `DATE` is `YYYY-MM-DD`. `WORK` is `off`, `on` (the full day), or ranges `HH:MM-HH:MM` joined by `+`, such as `09:00-12:00+14:00-18:00`. A range ends at `24:00` at the latest and does not pass midnight: give the part after midnight to the next date. A date given twice is refused.
+- **Effect.** An exception replaces the weekly pattern on its date, in the local time zone of the machine. A normal work day counts 24 hours, so `00:00-12:00` is half a day. When the clocks change, the real hours of the date count.
+- **What follows it.** The `balanced` strategy with its loss guard, the budget (`cswap budget`, MCP `get_budget`) and the fleet panel. The other strategies keep wall-clock time. A running engine follows a change without a restart.
+- **Bad values.** `cswap config set` refuses a bad value with exit code 1. A bad stored value reads as no exception.
+- **A week with no work time.** The work share is 1, so quota that is left there reads as quota that will expire.
+
+The MCP server has three tools for the same setting. A change of `workDays` goes through `cswap config`.
+
+| Tool | What it does |
+|---|---|
+| `get_work_schedule` | The work days, every stored exception, and today's local date and weekday. |
+| `set_work_schedule` | Gives one date, or each date to `end_date` (inclusive), the same work. Replaces those dates and keeps the others. At most 92 dates in one call, from 14 days ago to 366 days ahead. |
+| `clear_work_schedule` | Returns one date, a range, or all dates (`everything=true`) to the weekly pattern. |
+
+Both write tools return the schedule with the advice before and after. On bad input they return `status` `error` and write nothing. They also drop exceptions older than 14 days.
+
 ## Loss guard (balanced)
 
 The loss guard puts first the usable account whose quota expires before the engine can spend it in work time. It works at any usage level.
 
 1. The fleet pace is the capacity-weighted used share divided by the capacity-weighted work share, over the measured accounts that count.
-2. The fleet work rate is `max(pace, RATE_FLOOR) * capacity of the fleet / work hours of one full week`, in capacity units per work hour. `RATE_FLOOR` is 0.5. A full week has 120 work hours for `mon-fri` and 168 for `all`.
+2. The fleet work rate is `max(pace, RATE_FLOOR) * capacity of the fleet / work hours of one full week`, in capacity units per work hour. `RATE_FLOOR` is 0.5. A full week has 120 work hours for `mon-fri` and 168 for `all`. With work exceptions, the rate is `max(pace, RATE_FLOOR)` times the sum of each account's capacity divided by the work hours of its own week (those of a normal week when that week has none).
 3. The need of an account is its capacity times the weekly quota it still has to spend to reach its weekly line, divided by the fleet work rate. The need is in work hours.
 4. An account is a guard account when its remaining work time is at most `GUARD_MARGIN` times its need and strictly below `GUARD_CAP_WORK_H`. `GUARD_MARGIN` is 1.25. `GUARD_CAP_WORK_H` is 24 work hours. The guard acts only in the last work day before a reset, so the strategy keeps spreading use during the rest of the week.
 5. An account whose remaining work time is 0 is a guard account when it has any need. So use on a rest day goes first to the quota that expires before the next work day.

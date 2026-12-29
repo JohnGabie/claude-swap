@@ -37,6 +37,8 @@ DATA_STATUSES = frozenset({"ok", "stale"})
 MAX_READING_AGE_S = 2 * 3600.0
 # Planning horizons: one day, three days, one week.
 HORIZON_HOURS = (24, 72, 168)
+# The reason names the work exceptions of the next days, at most this far.
+REASON_EXCEPTIONS_S = 7 * 24 * 3600.0
 
 NOTES = (
     "status: ok, no-accounts (nothing is set up) or unavailable (the usage source cannot be read).",
@@ -52,7 +54,10 @@ NOTES = (
     "it that is lost at a weekly reset inside the horizon unless it is used first; refillUnits "
     "comes back at those resets; availableUnits = inTankUnits + refillUnits. It is an upper "
     "bound: the 5-hour windows limit how fast one account can be used. reachableTokens "
-    "applies that limit: plan with reachableTokens.",
+    "applies that limit: plan with reachableTokens. Time that a work exception turns off "
+    "does not count in reachableTokens.",
+    "fleet.workExceptions: the dates from today on that differ from workDays; work is off, on "
+    "(the full day) or local time ranges. The pace and the elapsed shares already count them.",
     "Token figures are weighted tokens (see tokens.definition): output counts 5 times input, "
     "a cache read 0.01, and each model has a weight. They are estimates with a confidence word.",
 )
@@ -92,7 +97,7 @@ def _account(
     threshold: float,
     weekly_threshold: float,
     own_lines: tuple[float, float | None] | None = None,
-    work_days: frozenset[int] | None = None,
+    work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
 ) -> dict:
     """One account of the budget. ``measured`` is False with no usable reading.
@@ -206,12 +211,43 @@ def _add_tokens(account: dict, rate: dict | None) -> None:
 FIVE_HOURS_S = 5 * 3600.0
 
 
-def _reachable_tokens(account: dict, now: float, end: float) -> float | None:
+def _reachable_in_spans(account: dict, now: float, spans: list[tuple[float, float]]) -> float:
+    """``_reachable_tokens`` when only ``spans`` (in order) can be used."""
+    week, reset7, reset5 = account["_week_rate"], account["_reset7"], account["_reset5"]
+    weekly = 0.0
+    if any(reset7 is None or a < reset7 for a, _ in spans):
+        weekly += account["sevenDay"]["remainingPct"] * week
+    if reset7 is not None and any(b > reset7 for _, b in spans):
+        weekly += 100.0 * week
+    line, five = account["_line5"], account["_five_rate"]
+    if line is None or five is None:
+        return weekly
+    through = 0.0
+    free_at = now  # when the next 5-hour window can start
+    if reset5 is not None and reset5 > now:
+        if any(a < reset5 for a, _ in spans):
+            through += (account["_head5"] or 0.0) * five
+        free_at = reset5
+    for a, b in spans:
+        start = max(a, free_at)
+        if start < b:
+            windows = -(-(b - start) // FIVE_HOURS_S)
+            through += windows * line * five
+            free_at = start + windows * FIVE_HOURS_S
+    return min(weekly, through)
+
+
+def _reachable_tokens(account: dict, now: float, end: float,
+                      spans: list[tuple[float, float]] | None = None) -> float | None:
     """Tokens of one account that fit before ``end``: the weekly quota in
-    reach, limited by what its 5-hour windows let through. None with no rate."""
+    reach, limited by what its 5-hour windows let through. None with no rate.
+    ``spans`` (None = all the time) are the parts of the time that no work
+    exception turns off."""
     week = account["_week_rate"]
     if week is None:
         return None
+    if spans is not None:
+        return _reachable_in_spans(account, now, spans)
     weekly = account["sevenDay"]["remainingPct"] * week
     if account["_reset7"] is not None and account["_reset7"] <= end:
         weekly += 100.0 * week
@@ -258,7 +294,7 @@ def build_budget(
     token_meta: dict | None = None,
     horizon_hours: tuple | None = None,
     account_lines: Mapping[str, tuple[float, float | None]] | None = None,
-    work_days: frozenset[int] | None = None,
+    work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
 ) -> dict:
     """The budget of the fleet at ``now``, from one ``cswap pace`` payload.
@@ -277,7 +313,8 @@ def build_budget(
     uses the general lines. The fleet fields keep the general lines.
 
     ``work_days`` (None = all days) and ``tz`` (None = the local zone): the elapsed
-    share, the projection and the pace count only work time.
+    share, the projection and the pace count only work time. A
+    ``worktime.WorkCalendar`` adds the dates that differ from the weekly days.
     """
     own = account_lines if isinstance(account_lines, Mapping) else {}
     weekly_line = threshold if weekly_threshold is None else weekly_threshold
@@ -302,9 +339,16 @@ def build_budget(
     if pace_ratio is not None and line / max(capacity, 1e-9) >= MIN_ELAPSED_FOR_PROJECTION:
         expected_loss = capacity * max(0.0, 1.0 - min(1.0, pace_ratio))
 
+    exceptions = worktime.upcoming(work_days, now, tz)
     waits = [_ts(a["usableAt"]) for a in accounts if a["measured"] and not a["usableNow"] and a.get("usableAt")]
     next_usable = min((w for w in waits if w is not None), default=None)
     advice, reason = _advice(accounts, pace_ratio, next_usable)
+    last_day = datetime.fromtimestamp(now + REASON_EXCEPTIONS_S, tz).date()
+    soon = [e for e in exceptions if e[0] <= last_day]
+    if soon and advice != "unknown":
+        reason += f"; work schedule counted: {worktime.describe(soon)}"
+    # Weekly rest days stay reachable; only an exception takes time away.
+    reach_days = worktime.with_exceptions(None, dict(exceptions))
 
     resets = sorted(
         (
@@ -345,9 +389,10 @@ def build_budget(
                 sum(a["sevenDay"]["remainingTokens"] for a in measured_accounts)
                 + sum(100.0 * a["_week_rate"] for a in inside)
             )
+            spans = None if reach_days is None else list(worktime.work_spans(now, end, reach_days, tz))
             row["reachableTokens"] = min(
                 row["availableTokens"],
-                round(sum(_reachable_tokens(a, now, end) for a in measured_accounts)),
+                round(sum(_reachable_tokens(a, now, end, spans) for a in measured_accounts)),
             )
             row["reachablePctOfAvailable"] = (
                 _round(100.0 * row["reachableTokens"] / row["availableTokens"], 1)
@@ -411,6 +456,10 @@ def build_budget(
             "thresholdPct": threshold,
             "weeklyThresholdPct": weekly_line,
             "workDays": worktime.format_days(work_days),
+            "workExceptions": [
+                {"date": day.isoformat(), "work": worktime.format_work(ranges)}
+                for day, ranges in exceptions
+            ],
         },
         "accounts": accounts,
         "resets": resets,

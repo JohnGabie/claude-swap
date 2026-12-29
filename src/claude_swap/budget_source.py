@@ -11,7 +11,7 @@ import json
 import time
 from pathlib import Path
 
-from claude_swap import budget, paths, token_model
+from claude_swap import budget, paths, token_model, worktime
 
 CALIBRATION_FILENAME = "budget_calibration.json"
 HOOK_STATE_FILENAME = "budget_hook.json"
@@ -70,14 +70,14 @@ def token_rates(root: Path, pace: dict, now: float) -> dict:
     return budget_calibrate.rates(store, _plans(pace))
 
 
-def work_days(root: Path) -> frozenset[int] | None:
-    """The days of ``autoswitch.workDays``; a missing or bad value gives None (all days)."""
-    from claude_swap import worktime
-
+def work_days(root: Path) -> worktime.WorkDays:
+    """The work time of ``autoswitch.workDays`` and ``autoswitch.workExceptions``. A missing or
+    bad value reads as all days, and as no exception."""
     try:
         data = json.loads((Path(root) / "settings.json").read_text(encoding="utf-8"))
-        return worktime.parse_days(data["autoswitch"]["workDays"])
-    except (OSError, ValueError, KeyError, TypeError):
+        section = data["autoswitch"]
+        return worktime.build_calendar(section.get("workDays"), section.get("workExceptions"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
 

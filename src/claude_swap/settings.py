@@ -15,6 +15,7 @@ lists them and the auto-switch loop logs them as it starts.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import difflib
 import json
@@ -22,13 +23,14 @@ import logging
 import math
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 from claude_swap import worktime
-from claude_swap.exceptions import ConfigError
+from claude_swap.exceptions import ConfigError, LockError
 from claude_swap.fsutil import atomic_write_text, publish_target
+from claude_swap.locking import FileLock
 
 SETTINGS_SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.json"
@@ -89,11 +91,19 @@ class AutoSwitchSettings:
     # ``worktime.format_days`` ("all", "mon-fri", "mon,wed,fri"). Only work
     # time counts toward an account's week.
     work_days: str = worktime.ALL_DAYS
+    # Dates that differ from ``work_days``, in the normal form of
+    # ``worktime.format_exceptions``. None = no exception.
+    work_exceptions: str | None = None
 
 
 def normalize_work_days(text: str) -> str:
     """The normal form of a work-days text; ``ValueError`` for a bad one."""
     return worktime.format_days(worktime.parse_days(text))
+
+
+def normalize_work_exceptions(text: str | None) -> str | None:
+    """The normal form of a work-exceptions text; ``ValueError`` for a bad one."""
+    return worktime.format_exceptions(worktime.parse_exceptions(text))
 
 
 @dataclass(frozen=True)
@@ -251,6 +261,15 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             normalize=normalize_work_days,
         ),
         SettingSpec(
+            "autoswitch", "workExceptions", "work_exceptions", "string",
+            help=(
+                "Balanced strategy: dates that differ from workDays "
+                "(2026-12-30=00:00-12:00,2026-12-31=off,2027-01-02=on); "
+                "join the ranges of one date with +"
+            ),
+            normalize=normalize_work_exceptions,
+        ),
+        SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
             help="Color theme; auto follows the terminal background",
         ),
@@ -351,6 +370,18 @@ def parse_model_names(value: str | None) -> tuple[str, ...]:
         if name and name.lower() not in seen:
             seen[name.lower()] = name
     return tuple(seen.values())
+
+
+@contextlib.contextmanager
+def _write_lock(backup_root: Path) -> Iterator[None]:
+    """One settings writer at a time, across processes, for a whole
+    read-modify-write. A leaf lock: nothing else is locked inside it."""
+    lock = FileLock(backup_root / ".settings.lock")
+    try:
+        with lock:
+            yield
+    except LockError as e:
+        raise ConfigError("settings.json is being changed by another process; try again") from e
 
 
 def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
@@ -594,15 +625,16 @@ def load_usage_settings(backup_root: Path) -> UsageSettings:
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
     """Write the autoswitch section, preserving unknown keys and sections."""
     path = settings_path(backup_root)
-    raw = _read_raw(path)
-    raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
-    section = raw.get("autoswitch")
-    if not isinstance(section, dict):
-        section = {}
-    for field, json_key in _AUTOSWITCH_KEYS.items():
-        section[json_key] = getattr(settings, field)
-    raw["autoswitch"] = section
-    atomic_write_json(path, raw)
+    with _write_lock(backup_root):
+        raw = _read_raw(path)
+        raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
+        section = raw.get("autoswitch")
+        if not isinstance(section, dict):
+            section = {}
+        for field, json_key in _AUTOSWITCH_KEYS.items():
+            section[json_key] = getattr(settings, field)
+        raw["autoswitch"] = section
+        atomic_write_json(path, raw)
 
 
 def setting_spec(dotted_key: str) -> SettingSpec:
@@ -728,31 +760,58 @@ def set_setting(backup_root: Path, dotted_key: str, raw_value: str):
     """
     spec = setting_spec(dotted_key)
     value = parse_setting_value(spec, raw_value)
+    return update_setting(backup_root, dotted_key, lambda _stored: value)
+
+
+def update_setting(backup_root: Path, dotted_key: str, change: Callable):
+    """Write ``change(stored value or None)`` to one key; returns the new value.
+
+    The read and the write are one step for every other settings writer.
+    ``None`` removes the key. When ``change`` raises, nothing is written.
+    """
+    spec = setting_spec(dotted_key)
     path = settings_path(backup_root)
-    raw = _read_raw_for_write(path)
-    raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
-    section = raw.get(spec.section)
-    if not isinstance(section, dict):
-        section = {}
-    section[spec.json_key] = value
-    raw[spec.section] = section
-    atomic_write_json(path, raw)
+    with _write_lock(backup_root):
+        raw = _read_raw_for_write(path)
+        section = raw.get(spec.section)
+        if not isinstance(section, dict):
+            section = {}
+        value = change(section.get(spec.json_key))
+        if value is None and spec.json_key not in section:
+            return None
+        raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
+        if value is None:
+            del section[spec.json_key]
+        else:
+            section[spec.json_key] = value
+        if section:
+            raw[spec.section] = section
+        else:
+            del raw[spec.section]
+        atomic_write_json(path, raw)
     return value
+
+
+def load_work_exceptions(backup_root: Path) -> str | None:
+    """The stored ``autoswitch.workExceptions`` text as it is, or None."""
+    section = _read_raw(settings_path(backup_root)).get("autoswitch")
+    return section.get("workExceptions") if isinstance(section, dict) else None
 
 
 def unset_setting(backup_root: Path, dotted_key: str) -> bool:
     """Remove one key from settings.json; False if it wasn't set (no write)."""
     spec = setting_spec(dotted_key)
     path = settings_path(backup_root)
-    raw = _read_raw_for_write(path)
-    section = raw.get(spec.section)
-    if not isinstance(section, dict) or spec.json_key not in section:
-        return False
-    raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
-    del section[spec.json_key]
-    if not section:
-        del raw[spec.section]
-    atomic_write_json(path, raw)
+    with _write_lock(backup_root):
+        raw = _read_raw_for_write(path)
+        section = raw.get(spec.section)
+        if not isinstance(section, dict) or spec.json_key not in section:
+            return False
+        raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
+        del section[spec.json_key]
+        if not section:
+            del raw[spec.section]
+        atomic_write_json(path, raw)
     return True
 
 
