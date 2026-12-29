@@ -14,7 +14,8 @@ reset and makes no network call. The file ``limit_resets.json`` in the backup
 root holds account numbers, kinds, counts and times: no email, no name.
 
 The functions below the storage part are pure. ``now`` and resets are POSIX
-seconds; ``work_seconds(start, end)`` gives the work time of a span.
+seconds; ``work_days`` and ``tz`` select the work time (see ``worktime``).
+The budget and the balanced strategy both get their figures from ``fuel_for``.
 """
 
 from __future__ import annotations
@@ -22,12 +23,13 @@ from __future__ import annotations
 import json
 import math
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 
+from claude_swap import balance, billing_dates, worktime
 from claude_swap.exceptions import ConfigError, LockError
 from claude_swap.locking import FileLock
 from claude_swap.settings import atomic_write_json
@@ -43,8 +45,6 @@ FIVE_HOURS_S = 5 * 3600.0
 KEEP_USED_S = WEEK_S + 86400.0
 # From this weekly percent on, redeeming forfeits almost nothing.
 REDEEM_AT_PCT = 95.0
-
-WorkSeconds = Callable[[float, float], float]
 
 
 @dataclass(frozen=True)
@@ -84,6 +84,15 @@ def parse_time(text) -> float:
     if when.tzinfo is None:
         raise ValueError(f"the time needs a zone: {text!r}")
     return when.timestamp()
+
+
+def parse_expiry(text: str, tz: tzinfo | None = None) -> float:
+    """``parse_time``, or a plain ``YYYY-MM-DD``: valid through 23:59 of that local day."""
+    try:
+        day = worktime.parse_date(text)
+    except ValueError:
+        return parse_time(text)
+    return datetime(day.year, day.month, day.day, 23, 59, tzinfo=tz).timestamp()
 
 
 def iso(ts: float | None) -> str | None:
@@ -265,14 +274,34 @@ class Fuel:
     ``banked``: resets that can still be redeemed in work time this week.
     ``reachable``: the part of them that can also be spent before the weekly
     reset, given the 5-hour limit; None = not known. ``redeemed``: resets
-    already redeemed this week and visible in the reading. ``unknown``: Fable
-    resets, gain not known.
+    already redeemed this week and visible in the reading.
     """
 
     banked: float = 0.0
     reachable: float | None = 0.0
     redeemed: int = 0
-    unknown: int = 0
+
+
+def spendable_seconds(start: float, end: float, work_days: worktime.WorkDays,
+                      tz: tzinfo | None) -> float:
+    """The work time of ``[start, end)`` that banked fuel may rely on.
+
+    A normal work day counts from midnight, so after days off the calendar
+    puts the return at 00:00. When the quota ends inside that first day, the
+    hours from midnight are a convention, not a plan: they do not count. A
+    return date with given hours (a work exception) counts.
+    """
+    def at_midnight(t: float) -> bool:
+        here = datetime.fromtimestamp(t, tz)
+        return (here.hour, here.minute) == (0, 0)
+
+    total, previous = 0.0, start
+    for a, b in worktime.work_spans(start, end, work_days, tz):
+        cut_return_day = a > previous and b >= end and at_midnight(a) and not at_midnight(b)
+        if not cut_return_day:
+            total += b - a
+        previous = b
+    return total
 
 
 def account_fuel(
@@ -281,7 +310,8 @@ def account_fuel(
     now: float,
     weekly_reset: float | None,
     weekly_pct: float,
-    work_seconds: WorkSeconds,
+    work_days: worktime.WorkDays = None,
+    tz: tzinfo | None = None,
     *,
     reading_at: float | None = None,
     week_pct_per_window: float | None = None,
@@ -301,8 +331,8 @@ def account_fuel(
     spends (100 * fivePerPct / weekPerPct): None when it is not known, then
     ``reachable`` is None; ``math.inf`` for a plan with no 5-hour limit. The
     window open now ends at ``five_reset`` and lets ``five_headroom_pct`` more
-    through; a later one lets ``window_pct`` (the 5-hour line) through. Later
-    windows are counted up, so the result is an upper bound.
+    through. After it, each 5 hours of ``spendable_seconds`` let ``window_pct``
+    (the 5-hour line) through, and a part of 5 hours its part.
 
     ``ends_at`` is the end of a subscription that will not renew: it stops the
     account, and its resets, before ``weekly_reset``.
@@ -314,9 +344,11 @@ def account_fuel(
     if weekly_reset is None or weekly_reset <= now:
         return Fuel()
     end = weekly_reset if ends_at is None else min(weekly_reset, ends_at)
-    mine = [b for b in book.banked if b.account == account and _live(b, now)]
-    open_now = [b for b in mine if b.kind in WEEKLY_KINDS
-                and work_seconds(now, _deadline(b, end)) > 0]
+    open_now = [
+        b for b in book.banked
+        if b.account == account and b.kind in WEEKLY_KINDS and _live(b, now)
+        and worktime.work_seconds(now, _deadline(b, end), work_days, tz) > 0
+    ]
     this_week = [r for r in book.redeemed if r.account == account and r.kind in WEEKLY_KINDS
                  and weekly_reset - WEEK_S <= r.at <= now]
     pending = [r for r in this_week if reading_at is not None and r.at > reading_at]
@@ -327,8 +359,10 @@ def account_fuel(
     elif n:
         start, through = now, 0.0
         if five_reset is not None and five_reset > now:
-            start, through = five_reset, five_headroom_pct
-        through += math.ceil(work_seconds(start, end) / FIVE_HOURS_S) * window_pct
+            start = five_reset
+            if worktime.work_seconds(now, min(five_reset, end), work_days, tz) > 0:
+                through = five_headroom_pct
+        through += spendable_seconds(start, end, work_days, tz) / FIVE_HOURS_S * window_pct
         # A full reset also gives back the 5-hour window it is redeemed in.
         fulls = sum(b.count for b in open_now if b.kind == "full")
         fulls += sum(1 for r in pending if r.kind == "full")
@@ -337,8 +371,61 @@ def account_fuel(
         # No windows and no limit (0 * inf) is no fuel, not NaN.
         spend = through / 100.0 * week_pct_per_window / 100.0 if through else 0.0
         reachable = max(0.0, min(float(n), spend - left))
-    return Fuel(float(n), reachable, len(this_week) - len(pending),
-                sum(b.count for b in mine if b.kind == "fable"))
+    return Fuel(float(n), reachable, len(this_week) - len(pending))
+
+
+def fuel_for(
+    book: Book,
+    account: balance.Account,
+    now: float,
+    five_line: float,
+    rate: Mapping | None,
+    work_days: worktime.WorkDays = None,
+    tz: tzinfo | None = None,
+    *,
+    reading_at: float | None = None,
+    ends_at: float | None = None,
+) -> Fuel:
+    """``account_fuel`` of a measured ``balance.Account``; no fuel for an unmeasured one.
+
+    ``rate`` is the account's row of ``budget_calibrate.rates``."""
+    pct7, _ = balance._window(account.seven_day, now)
+    if pct7 is None:
+        return Fuel()
+    pct5, reset5 = balance._window(account.five_hour, now)
+    per_window = None
+    if balance._plan_key(account.plan) in balance.NO_FIVE_HOUR_LIMIT_PLANS:
+        per_window, reset5 = math.inf, None
+    elif rate and rate.get("weekPerPct") and rate.get("fivePerPct"):
+        per_window = 100.0 * rate["fivePerPct"] / rate["weekPerPct"]
+    return account_fuel(
+        book, account.id, now, balance._next_weekly_reset(account.seven_day, now), pct7,
+        work_days, tz, reading_at=reading_at, week_pct_per_window=per_window,
+        five_reset=reset5, five_headroom_pct=max(0.0, five_line - (pct5 or 0.0)),
+        window_pct=five_line, ends_at=ends_at,
+    )
+
+
+def with_fuel(
+    accounts: Sequence[balance.Account],
+    now: float,
+    book: Book,
+    billing: Mapping[int, billing_dates.Billing],
+    rates: Mapping[str, Mapping],
+    five_lines: Mapping[int, float],
+    work_days: worktime.WorkDays = None,
+    tz: tzinfo | None = None,
+    read_at: Mapping[int, float | None] | None = None,
+) -> list[balance.Account]:
+    """``accounts`` with their banked and redeemed resets and the end of a
+    subscription that will not renew. An unknown gain adds nothing."""
+    out = []
+    for a in accounts:
+        ends = billing_dates.ends_at(billing.get(a.id), tz)
+        fuel = fuel_for(book, a, now, five_lines[a.id], rates.get(str(a.id)), work_days, tz,
+                        reading_at=(read_at or {}).get(a.id), ends_at=ends)
+        out.append(replace(a, extra=fuel.reachable or 0.0, redeemed=fuel.redeemed, ends_at=ends))
+    return out
 
 
 def _earliest(*times: float | None) -> float | None:
@@ -350,40 +437,16 @@ def _deadline(b: Banked, stop: float | None) -> float:
     return math.inf if end is None else end
 
 
-def pace_terms(capacity: float, used: float, elapsed: float, fuel: Fuel = Fuel()) -> tuple[float, float]:
-    """``(used, line)`` of one account for the fleet pace ``sum(used) / sum(line)``.
-
-    ``used`` and ``elapsed`` are shares, 0..1. The account's week holds
-    ``1 + reachable + redeemed`` quotas: ``capacity * (used + redeemed)`` over
-    ``capacity * (1 + reachable + redeemed) * elapsed``. With no resets these
-    are ``capacity * used`` and ``capacity * elapsed``. An unknown ``reachable``
-    adds nothing.
-
-    Redeeming sets the used percent to 0 and takes one from the bank. Counting
-    only the bank would then drop the pace to 0, as if the week were untouched.
-    So a redeemed reset stays in both terms until the weekly reset. The pace
-    moves only by the quota that was forfeited: redeeming at 90% used, half
-    way through the week, takes it from 0.9 to 1.0 (with the bank reachable).
-    """
-    total = 1.0 + (fuel.reachable or 0.0) + fuel.redeemed
-    return capacity * (used + fuel.redeemed), capacity * total * elapsed
-
-
 # --- hint --------------------------------------------------------------------
 
 
-def last_work_moment(now: float, end: float, work_seconds: WorkSeconds) -> float | None:
-    """The end of the last work time in ``[now, end)``, to the second; None with none."""
-    if end <= now or work_seconds(now, end) <= 0:
-        return None
-    low, high = now, end
-    while high - low > 1.0:
-        middle = (low + high) / 2.0
-        if work_seconds(middle, end) > 0:
-            low = middle
-        else:
-            high = middle
-    return high
+def last_work_moment(now: float, end: float, work_days: worktime.WorkDays,
+                     tz: tzinfo | None) -> float | None:
+    """The end of the last work time in ``[now, end)``; None with none."""
+    last = None
+    for _, last in worktime.work_spans(now, end, work_days, tz):
+        pass
+    return last
 
 
 def redeem_hint(
@@ -392,8 +455,9 @@ def redeem_hint(
     now: float,
     weekly_reset: float | None,
     weekly_pct: float,
-    work_seconds: WorkSeconds,
     fuel: Fuel,
+    work_days: worktime.WorkDays = None,
+    tz: tzinfo | None = None,
     ends_at: float | None = None,
 ) -> dict | None:
     """When the user should redeem the next weekly or full reset; None with none to redeem.
@@ -413,7 +477,7 @@ def redeem_hint(
         if b.account != account or b.kind not in WEEKLY_KINDS or not _live(b, now):
             continue
         end = _deadline(b, stop)
-        latest = last_work_moment(now, end, work_seconds) if math.isfinite(end) else None
+        latest = last_work_moment(now, end, work_days, tz) if math.isfinite(end) else None
         if latest is not None and (best is None or latest < best[0]):
             best = latest, b
     if best is None:

@@ -54,6 +54,11 @@ The budget payload carries `schemaVersion` `1`. The pace fields count work time,
 |---|---|
 | `fleet.workDays` | The work days in normal form (`all`, `mon-fri`, `mon,wed,fri`, ...). Added; absent from older payloads. |
 | `fleet.workExceptions` | The [work exceptions](auto-switch.md#work-exceptions) from today on, in date order: a list of `{"date": "2026-12-31", "work": "off"}`. `work` is `off`, `on` or time ranges. Empty with none. Added; absent from older payloads. |
+| `fleet.bankedResetUnits`, `accounts[].bankedResetUnits` | Capacity units that recorded [limit resets](auto-switch.md#limit-resets) can still add before the weekly reset. In `paceRatio`, but not in `remainingUnits` or the horizons: they are not usable until redeemed. `null` when the gain is not known. Added. |
+| `fleet.redeemHints` | Which resets to redeem, the most urgent first: `accountId`, `kind`, `action` (`redeem_now` or `spend_first`), `latestAt`, `expiresAt`, `keepsForNextWeek`, `gainKnown`. Added. |
+| `accounts[].limitResets` | The recorded resets: `kind`, `count`, `expiresAt`. Present only with a record. Added. |
+| `accounts[].nextBillingAt`, `accounts[].renews` | The [billing date](auto-switch.md#billing-dates) (`YYYY-MM-DD` or `null`) and `yes`, `no` or `unknown`. Present only with a record. Added. |
+| `accounts[].subscriptionEnded` | `true` when a subscription that does not renew has ended; the account is then not measured. Added. |
 | `accounts[].sevenDay.elapsedPct` | The work share of the account week, in percent: the share of the work time of its week that has passed. With `all` it equals the wall-clock share. |
 | `accounts[].sevenDay.projectedEndPct` | `min(100, pct / work share)`, with the work share unrounded. |
 | `fleet.paceRatio` | Used share divided by work share over the fleet, weighted by capacity. |

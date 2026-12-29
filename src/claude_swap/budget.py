@@ -25,7 +25,7 @@ import math
 from collections.abc import Mapping
 from datetime import datetime, timezone, tzinfo
 
-from claude_swap import balance, lines, worktime
+from claude_swap import balance, billing_dates, limit_resets, lines, worktime
 
 SCHEMA_VERSION = 1
 SLOW_DOWN_RATIO = 1.05
@@ -58,6 +58,13 @@ NOTES = (
     "does not count in reachableTokens.",
     "fleet.workExceptions: the dates from today on that differ from workDays; work is off, on "
     "(the full day) or local time ranges. The pace and the elapsed shares already count them.",
+    "Limit resets: Anthropic now and then gives an account a reset that the user redeems by hand. "
+    "accounts[].limitResets lists the recorded ones. bankedResetUnits is the part of them that can "
+    "still be spent before the weekly reset, given the 5-hour windows and the work time: it is in "
+    "paceRatio, not in remainingUnits or the horizons, because it is not usable until redeemed. "
+    "fleet.redeemHints says which to redeem and when. Null means the gain is not known.",
+    "accounts[].nextBillingAt and renews come from the user. With renews no, the account's quota "
+    "and its resets end at that date; yes and unknown change no figure.",
     "Token figures are weighted tokens (see tokens.definition): output counts 5 times input, "
     "a cache read 0.01, and each model has a weight. They are estimates with a confidence word.",
 )
@@ -99,6 +106,9 @@ def _account(
     own_lines: tuple[float, float | None] | None = None,
     work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
+    book: limit_resets.Book = limit_resets.Book(),
+    billing: billing_dates.Billing | None = None,
+    rate: dict | None = None,
 ) -> dict:
     """One account of the budget. ``measured`` is False with no usable reading.
 
@@ -107,7 +117,10 @@ def _account(
     of its own: the account is then judged on those, and ``lines`` says so.
 
     ``work_days`` and ``tz`` (see ``worktime``): the elapsed share is the work share.
-    ``work_days`` None keeps the wall-clock share of ``balance._weekly``."""
+    ``work_days`` None keeps the wall-clock share of ``balance._weekly``.
+
+    ``book`` and ``billing`` are what the user recorded (``limit_resets``,
+    ``billing_dates``); ``rate`` is the account's row of ``token_rates``."""
     plan = raw.get("plan") if isinstance(raw.get("plan"), str) else "unknown"
     capacity = balance.plan_capacity(plan)
     out: dict = {
@@ -119,6 +132,19 @@ def _account(
         "measured": False,
         "usableNow": False,
     }
+    # Only with a record: an account with none keeps its plain fields.
+    recorded = [
+        {"kind": b.kind, "count": b.count, "expiresAt": limit_resets.iso(b.expires_at)}
+        for b in book.banked if b.account == raw.get("id")
+    ]
+    if recorded:
+        out["limitResets"] = recorded
+    if billing is not None:
+        out.update(billing_dates.fields(billing, datetime.fromtimestamp(now, tz).date()))
+    ends_at = billing_dates.ends_at(billing, tz)
+    if ends_at is not None and ends_at <= now:
+        out["subscriptionEnded"] = True
+        return out
     if raw.get("status") not in DATA_STATUSES:
         return out
     fetched = _ts(out["fetchedAt"])
@@ -136,7 +162,8 @@ def _account(
         "weeklyPct": weekly_threshold,
         "own": own_lines is not None,
     }
-    account = balance.Account(0, plan, _window(raw.get("fiveHour")), _window(raw.get("sevenDay")))
+    number = raw.get("id") if isinstance(raw.get("id"), int) else 0
+    account = balance.Account(number, plan, _window(raw.get("fiveHour")), _window(raw.get("sevenDay")))
     weekly = balance._weekly(account, now)
     if weekly is None:
         return out
@@ -144,8 +171,8 @@ def _account(
     no_five = balance._plan_key(plan) in balance.NO_FIVE_HOUR_LIMIT_PLANS
     pct5, reset5 = balance._window(account.five_hour, now)
     reset7 = balance._next_weekly_reset(account.seven_day, now)
-    if work_days is not None and counted and reset7 is not None:
-        elapsed = worktime.work_share(reset7, now, work_days, tz)
+    if (work_days is not None or ends_at is not None) and counted and reset7 is not None:
+        elapsed = balance.week_share(reset7, now, work_days, tz, ends_at)
 
     blocked_by, usable_at = None, None
     if pct7 >= weekly_threshold:
@@ -182,6 +209,15 @@ def _account(
             "resetsAt": _iso(reset5),
             "headroomPct": _round(max(0.0, threshold - pct5)),
         }
+    fuel = limit_resets.fuel_for(book, account, now, threshold, rate, work_days, tz,
+                                 reading_at=fetched, ends_at=ends_at)
+    out["bankedResetUnits"] = (
+        None if fuel.reachable is None else _round(capacity * fuel.reachable, 3)
+    )
+    out["_fuel"], out["_ends"] = fuel, ends_at
+    out["_stop"] = billing_dates.fuel_end(reset7, ends_at)
+    out["_refills"] = billing_dates.refills(reset7, ends_at)
+    out["_hint"] = limit_resets.redeem_hint(book, number, now, reset7, pct7, fuel, work_days, tz, ends_at)
     # Internal fields for the fleet sums; removed before the payload leaves.
     out["_u"], out["_e"], out["_counted"], out["_reset7"] = pct7 / 100.0, elapsed, counted, reset7
     out["_reset5"], out["_head5"] = reset5, (None if no_five or pct5 is None else max(0.0, threshold - pct5))
@@ -242,10 +278,14 @@ def _reachable_tokens(account: dict, now: float, end: float,
     """Tokens of one account that fit before ``end``: the weekly quota in
     reach, limited by what its 5-hour windows let through. None with no rate.
     ``spans`` (None = all the time) are the parts of the time that no work
-    exception turns off."""
+    exception turns off. An earlier end of the subscription replaces ``end``."""
     week = account["_week_rate"]
     if week is None:
         return None
+    ends = account["_ends"]
+    if ends is not None and ends < end:
+        end = ends
+        spans = None if spans is None else [(a, min(b, ends)) for a, b in spans if a < ends]
     if spans is not None:
         return _reachable_in_spans(account, now, spans)
     weekly = account["sevenDay"]["remainingPct"] * week
@@ -296,6 +336,8 @@ def build_budget(
     account_lines: Mapping[str, tuple[float, float | None]] | None = None,
     work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
+    resets: limit_resets.Book = limit_resets.Book(),
+    billing: Mapping[int, billing_dates.Billing] | None = None,
 ) -> dict:
     """The budget of the fleet at ``now``, from one ``cswap pace`` payload.
 
@@ -315,12 +357,19 @@ def build_budget(
     ``work_days`` (None = all days) and ``tz`` (None = the local zone): the elapsed
     share, the projection and the pace count only work time. A
     ``worktime.WorkCalendar`` adds the dates that differ from the weekly days.
+
+    ``resets`` and ``billing`` hold what the user recorded about limit resets
+    and billing dates. Banked resets count in the pace as far as they can still
+    be spent (``limit_resets.account_fuel``); a subscription that will not
+    renew ends the fuel of its account.
     """
     own = account_lines if isinstance(account_lines, Mapping) else {}
     weekly_line = threshold if weekly_threshold is None else weekly_threshold
     raw_accounts = pace.get("accounts") if isinstance(pace, dict) else None
+    rates = token_rates if isinstance(token_rates, dict) else {}
     accounts = [
-        _account(raw, now, threshold, weekly_line, own.get(str(raw.get("id"))), work_days, tz)
+        _account(raw, now, threshold, weekly_line, own.get(str(raw.get("id"))), work_days, tz,
+                 resets, (billing or {}).get(raw.get("id")), rates.get(str(raw.get("id"))))
         for raw in (raw_accounts if isinstance(raw_accounts, list) else [])
         if isinstance(raw, dict)
     ]
@@ -334,10 +383,23 @@ def build_budget(
         if a["_counted"]:
             used += a["capacityUnits"] * a["_u"]
             line += a["capacityUnits"] * a["_e"]
-    pace_ratio = used / line if line >= balance.F_FLOOR else None
+    # The pace counts limit resets, by the same terms as the balanced strategy.
+    pace_used, pace_line, supply = used, line, capacity
+    for a in accounts:
+        if a["measured"] and a["_counted"]:
+            fuel = a["_fuel"]
+            extra = fuel.reachable or 0.0
+            more_used, more_line = balance.reset_terms(a["capacityUnits"], a["_e"], extra, fuel.redeemed)
+            pace_used += more_used
+            pace_line += more_line
+            supply += a["capacityUnits"] * (extra + fuel.redeemed)
+    pace_ratio = pace_used / pace_line if pace_line >= balance.F_FLOOR else None
     expected_loss = None
     if pace_ratio is not None and line / max(capacity, 1e-9) >= MIN_ELAPSED_FOR_PROJECTION:
-        expected_loss = capacity * max(0.0, 1.0 - min(1.0, pace_ratio))
+        expected_loss = supply * max(0.0, 1.0 - min(1.0, pace_ratio))
+    gains = [a["bankedResetUnits"] for a in accounts if a["measured"]]
+    banked_units = None if None in gains else sum(gains)
+    hints = limit_resets.sort_hints([a["_hint"] for a in accounts if a["measured"]])
 
     exceptions = worktime.upcoming(work_days, now, tz)
     waits = [_ts(a["usableAt"]) for a in accounts if a["measured"] and not a["usableNow"] and a.get("usableAt")]
@@ -347,24 +409,32 @@ def build_budget(
     soon = [e for e in exceptions if e[0] <= last_day]
     if soon and advice != "unknown":
         reason += f"; work schedule counted: {worktime.describe(soon)}"
+    without_resets = used / line if line >= balance.F_FLOOR else None
+    if hints and advice != _advice(accounts, without_resets, next_usable)[0]:
+        reason += (
+            f"; counts {_round(banked_units or 0.0):g} units of banked limit resets: the user redeems "
+            f"each one when its account's weekly quota runs out, by {hints[0]['latestAt']} at the latest"
+        )
+    due = [str(h["accountId"]) for h in hints if h["action"] == "redeem_now"]
+    if due:
+        reason += f"; the user can redeem the banked reset of account {', '.join(due)} now"
     # Weekly rest days stay reachable; only an exception takes time away.
     reach_days = worktime.with_exceptions(None, dict(exceptions))
 
-    resets = sorted(
+    reset_rows = sorted(
         (
             {
-                "at": _iso(a["_reset7"]),
+                "at": _iso(a["_stop"]),
                 "accountId": a["id"],
                 "expiringUnits": a["sevenDay"]["remainingUnits"],
-                "refillUnits": a["capacityUnits"],
-                "hoursFromNow": _round((a["_reset7"] - now) / 3600.0, 1),
+                "refillUnits": a["capacityUnits"] if a["_refills"] else 0.0,
+                "hoursFromNow": _round((a["_stop"] - now) / 3600.0, 1),
             }
             for a in accounts
-            if a["measured"] and a["_reset7"] is not None
+            if a["measured"] and a["_stop"] is not None
         ),
         key=lambda r: r["at"],
     )
-    rates = token_rates if isinstance(token_rates, dict) else {}
     measured_accounts = [a for a in accounts if a["measured"]]
     for a in measured_accounts:
         _add_tokens(a, rates.get(str(a["id"])))
@@ -372,8 +442,9 @@ def build_budget(
     horizons = []
     for hours in (horizon_hours or HORIZON_HOURS):
         end = now + hours * 3600.0
-        inside = [a for a in accounts if a["measured"] and a["_reset7"] is not None and a["_reset7"] <= end]
-        expiring = sum(a["sevenDay"]["remainingUnits"] for a in inside)
+        stopping = [a for a in accounts if a["measured"] and a["_stop"] is not None and a["_stop"] <= end]
+        inside = [a for a in stopping if a["_refills"]]
+        expiring = sum(a["sevenDay"]["remainingUnits"] for a in stopping)
         refill = sum(a["capacityUnits"] for a in inside)
         total = remaining + refill
         row = {
@@ -453,6 +524,8 @@ def build_budget(
             "weekElapsedPct": _round(100.0 * line / capacity) if capacity else None,
             "paceRatio": _round(pace_ratio, 3),
             "expectedLossUnits": _round(expected_loss, 3),
+            "bankedResetUnits": _round(banked_units, 3),
+            "redeemHints": hints,
             "thresholdPct": threshold,
             "weeklyThresholdPct": weekly_line,
             "workDays": worktime.format_days(work_days),
@@ -462,7 +535,7 @@ def build_budget(
             ],
         },
         "accounts": accounts,
-        "resets": resets,
+        "resets": reset_rows,
         "horizons": horizons,
         "tokens": tokens,
         "notes": list(NOTES),

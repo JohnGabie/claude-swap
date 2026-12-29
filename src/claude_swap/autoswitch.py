@@ -51,7 +51,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import ClassVar
 
-from claude_swap import balance, budget_calibrate, oauth, pace_feed, poll_policy, worktime
+from claude_swap import (
+    balance, billing_dates, budget_calibrate, limit_resets, oauth, pace_feed, poll_policy, worktime,
+)
 from claude_swap.decision_log import DecisionLog
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
@@ -732,6 +734,30 @@ def _work_days_of(settings: AutoSwitchSettings, backup_root: Path) -> worktime.W
     are read at each call, so a running engine follows a change that another
     process makes. A bad text reads as all days, or as no exception."""
     return worktime.build_calendar(settings.work_days, load_work_exceptions(backup_root))
+
+
+def _with_records(
+    accounts: list[balance.Account],
+    now: float,
+    backup_root: Path,
+    five_lines: Mapping[int, float],
+    work_days: worktime.WorkDays,
+    read_at: Mapping[int, float | None],
+) -> list[balance.Account]:
+    """``accounts`` with the limit resets and subscription ends that the user
+    recorded, by the same rule as the budget. The files are read at each call,
+    so a running engine follows a change. With no record the list is returned
+    as it is and the calibration store is not read."""
+    book = limit_resets.load(backup_root, now)
+    billing = billing_dates.load(backup_root)
+    if book == limit_resets.Book() and not billing:
+        return accounts
+    rates = budget_calibrate.rates(
+        budget_calibrate.load_store(backup_root), {str(a.id): a.plan for a in accounts}
+    )
+    return limit_resets.with_fuel(
+        accounts, now, book, billing, rates, five_lines, work_days, None, read_at
+    )
 
 
 def _balance_accounts(
@@ -2126,6 +2152,7 @@ class AutoSwitchEngine:
                 candidates=oauth_candidates,
                 usage=usage,
                 raw_usage=raw_usage,
+                entries=entries,
                 headroom=headroom,
                 active_headroom=active_headroom,
                 settings=settings,
@@ -2165,6 +2192,7 @@ class AutoSwitchEngine:
                     candidates=oauth_candidates,
                     usage=usage,
                     raw_usage=raw_usage,
+                    entries=entries,
                     headroom=headroom,
                     active_headroom=active_headroom,
                     settings=settings,
@@ -3752,6 +3780,7 @@ class AutoSwitchEngine:
         plan_of: Callable[[str], str],
         raw_usage: dict[str, dict | str | None] | None = None,
         weekly_lines: Mapping[str, float | None] | None = None,
+        entries: Mapping[str, UsageEntry] | None = None,
     ) -> _BalancedChoice:
         """Run ``balance.decide`` on one snapshot. Pure apart from the plan
         reads: no emits, no state writes, so the two-phase commit runs it
@@ -3810,6 +3839,12 @@ class AutoSwitchEngine:
             "work_days": _work_days_of(settings, self.switcher.backup_dir),
             "tz": None,
         }
+
+        accounts = _with_records(
+            accounts, now, self.switcher.backup_dir,
+            {int(num): line for num, line in lines.items()}, lines_kw["work_days"],
+            {int(num): getattr(entry, "fetched_at", None) for num, entry in (entries or {}).items()},
+        )
 
         def run(accs: list[balance.Account]) -> balance.Decision:
             return balance.decide(

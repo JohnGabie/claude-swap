@@ -44,7 +44,7 @@ def test_an_end_date_limits_the_fuel(on, stops_before_reset):
 def test_an_ended_subscription_loses_its_banked_resets():
     book = lr.Book((lr.Banked(5, "full", 1, None),))
     ended = bd.ends_at(bd.make(on="2026-12-29", renews=False), TZ)
-    fuel = lr.account_fuel(book, 5, NOW, RESET, 50.0, lambda a, b: max(0.0, b - a),
+    fuel = lr.account_fuel(book, 5, NOW, RESET, 50.0, None, TZ,
                            week_pct_per_window=12.8, ends_at=ended)
     assert (fuel.banked, fuel.reachable) == (0, 0)
 

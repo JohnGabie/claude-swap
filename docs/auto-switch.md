@@ -44,6 +44,32 @@ The MCP server has three tools for the same setting. A change of `workDays` goes
 
 Both write tools return the schedule with the advice before and after. On bad input they return `status` `error` and write nothing. They also drop exceptions older than 14 days.
 
+## Limit resets
+
+Anthropic now and then gives an account a [limit reset](https://support.claude.com/en/articles/17007452-what-is-a-limit-reset), which the user redeems at claude.ai, Settings, Usage. cswap cannot see or redeem one: it only records what you tell it, in `limit_resets.json` (account numbers, kinds, counts and times).
+
+- **Kinds.** `full` and `weekly` add weekly quota. `5-hour` and `fable` are recorded, but add no weekly figure.
+- **Banked fuel.** A banked reset counts as far as it can still be spent before the account's weekly reset. The limit is what the 5-hour windows let through in the work time left, less the weekly quota still there. A `full` reset adds one 5-hour window. After days off, the hours from midnight of the return day do not count when the weekly reset falls inside that day, unless a work exception gives its hours.
+- **Pace.** The budget and the `balanced` strategy add this fuel to the quota of the week, so the pace falls. With no token rate for the account, the gain is unknown and nothing is added.
+- **After redeeming.** Record it with `use_limit_reset`. The redeemed quota then counts as part of the week until the weekly reset, which does not move.
+- **When to redeem.** `fleet.redeemHints` gives the last useful moment: the expiry, the weekly reset or the end of the last work time, whichever comes first. The best moment is when the weekly quota is almost used up.
+
+| MCP tool | What it does |
+|---|---|
+| `get_limit_resets` | The recorded resets and the hints. |
+| `set_limit_reset` | Records resets of one account. An expiry given as a date is valid through 23:59 of that day. |
+| `use_limit_reset` | Records that the user redeemed one. |
+| `clear_limit_reset` | Deletes the records of an account, of a kind, or all (`everything=true`). |
+
+## Billing dates
+
+The billing day or date of an account, and whether it renews, as the user gave them (`billing_dates.json`). cswap never infers a renewal.
+
+- With `renews` `no`, the date is the end of the subscription. From 00:00 local time of that date the account and its limit resets are no fuel, and the `balanced` strategy leaves the account and does not choose it. Before it, the week of the account ends at that moment.
+- With `yes` or `unknown`, the date is only shown. A billing day advances by itself; in a short month it is the last day.
+
+The MCP tools are `get_account_billing`, `set_account_billing` and `clear_account_billing`. The write tools for resets and billing return the advice before and after; on bad input they return `status` `error` and write nothing.
+
 ## Loss guard (balanced)
 
 The loss guard puts first the usable account whose quota expires before the engine can spend it in work time. It works at any usage level.

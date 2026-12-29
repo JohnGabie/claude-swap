@@ -90,7 +90,7 @@ def current_budget(now: float | None = None, horizon_hours: tuple | None = None,
     """
     now = time.time() if now is None else now
     try:
-        from claude_swap import budget_calibrate
+        from claude_swap import billing_dates, budget_calibrate, limit_resets
         from claude_swap.cli import _pace_payload
         from claude_swap.settings import load_settings
 
@@ -110,6 +110,8 @@ def current_budget(now: float | None = None, horizon_hours: tuple | None = None,
             account_lines=account_lines(root, settings.threshold, settings.weekly_threshold),
             work_days=work_days(root),
             tz=None,  # the local zone, read at each call (WD3)
+            resets=limit_resets.load(root, now),
+            billing=billing_dates.load(root),
         )
     except Exception:  # noqa: BLE001 - a planner must get an answer, not a traceback
         return budget.build_budget({}, now)

@@ -11,11 +11,17 @@ Tools:
 - ``fits``: do these tasks fit in the fuel reachable within some hours.
 - ``get_work_schedule``: the weekly work days and the dates that differ.
 - ``set_work_schedule`` / ``clear_work_schedule``: change those dates.
+- ``get_limit_resets``, ``set_limit_reset``, ``use_limit_reset``,
+  ``clear_limit_reset``: the record of limit resets an account holds.
+- ``get_account_billing``, ``set_account_billing``, ``clear_account_billing``:
+  the billing dates the user gave.
 
 The budget tools only read. The measurement tools append to local files
 (``tasks.jsonl``, ``measures.jsonl``). The schedule tools write one setting,
 ``autoswitch.workExceptions``, which the balanced strategy also follows
-(see ``work_schedule``). No tool changes or switches an account.
+(see ``work_schedule``). The reset and billing tools write the files of
+``limit_resets`` and ``billing_dates``; they only record, and never redeem a
+reset or touch a subscription. No tool changes or switches an account.
 
 The server holds what ``cswap pace`` holds: account numbers and plan words.
 No email, no organization or account name, no token. It makes no network
@@ -40,7 +46,11 @@ INSTRUCTIONS = (
     "carries a confidence word; `unknown` means there is no data yet, not zero. "
     "The pace counts only the time the user works. When the user says when they will or will "
     "not work (a day off, a half day, a trip, a worked weekend), call set_work_schedule, so "
-    "the advice stops saving quota for time off. Use only dates that the user gave."
+    "the advice stops saving quota for time off. Use only dates that the user gave. "
+    "Limit resets that Anthropic gave an account count as fuel once they are recorded: call "
+    "set_limit_reset when the user says an account has one, and use_limit_reset right after "
+    "the user redeemed it. fleet.redeemHints says when to redeem; only the user can do it, "
+    "at claude.ai, Settings, Usage. Never guess an expiry or a billing date."
 )
 
 
@@ -197,6 +207,63 @@ def run() -> int:
         everything=true for all of them. Call it when the user cancels a change of plans.
         Returns the schedule and the advice before and after, or status "error"."""
         return work_schedule.clear(root(), start_date, end_date, everything)
+
+    from claude_swap import account_records
+
+    @server.tool()
+    def get_limit_resets() -> dict:
+        """The limit resets recorded for each account and the hints on when to redeem them."""
+        return account_records.resets(root())
+
+    @server.tool()
+    def set_limit_reset(account: int, kind: str, expires_at: str | None, count: int = 1) -> dict:
+        """Record that an account holds limit resets that are not redeemed yet. It only
+        records: it never redeems a reset. Call it when the user says an account has one.
+
+        kind: "full" (weekly and 5-hour limit), "weekly", "5-hour" or "fable". expires_at:
+        ISO 8601 with a zone, or YYYY-MM-DD when the hour is not known (valid through that
+        day); null only when Claude shows no expiry. Never guess an expiry: ask the user.
+        count replaces the count recorded for the same account, kind and expiry.
+        Returns the record and the advice before and after, or status "error"."""
+        return account_records.set_reset(root(), account, kind, expires_at, count)
+
+    @server.tool()
+    def use_limit_reset(account: int, kind: str, redeemed_at: str | None = None) -> dict:
+        """Record that the user has already redeemed one reset. It does not redeem it.
+        redeemed_at: ISO 8601 with a zone; default now. Returns as set_limit_reset."""
+        return account_records.use_reset(root(), account, kind, redeemed_at)
+
+    @server.tool()
+    def clear_limit_reset(account: int | None = None, kind: str | None = None,
+                          everything: bool = False) -> dict:
+        """Delete recorded resets that are not redeemed: of an account, of a kind, of both,
+        or everything=true. It changes only the record. Returns as set_limit_reset."""
+        return account_records.clear_resets(root(), account, kind, everything)
+
+    @server.tool()
+    def get_account_billing() -> dict:
+        """The billing dates the user gave for each account, and whether it renews."""
+        return account_records.billing(root())
+
+    @server.tool()
+    def set_account_billing(account: int, day: int | None = None, date: str | None = None,
+                            renews: str = "unknown") -> dict:
+        """Record when an account is billed. Never guess a date: ask the user. It only
+        records and never changes a subscription.
+
+        day: the billing day of the month (1-31). date: a concrete YYYY-MM-DD. renews:
+        "yes", "no" or "unknown". "no" needs a date, the end of the subscription: from the
+        start of that day the account and its limit resets no longer count as fuel and the
+        balanced rotation leaves it. "yes" and "unknown" only show the date. Replaces the
+        record of the account. Returns the records and the advice before and after, or
+        status "error"."""
+        return account_records.set_billing(root(), account, day, date, renews)
+
+    @server.tool()
+    def clear_account_billing(account: int | None = None, everything: bool = False) -> dict:
+        """Delete the billing record of an account, or of all with everything=true.
+        Returns as set_account_billing."""
+        return account_records.clear_billing(root(), account, everything)
 
     server.run()
     return 0

@@ -185,6 +185,12 @@ class Account:
     five_hour: Window | None
     seven_day: Window | None
     blocked: bool = False
+    # Limit resets (see ``limit_resets``), in weekly quotas of this account:
+    # banked ones that can still be spent this week, and redeemed ones.
+    extra: float = 0.0
+    redeemed: int = 0
+    # The end of a subscription that will not renew (POSIX seconds).
+    ends_at: float | None = None
 
 
 # --- Output --------------------------------------------------------------
@@ -287,6 +293,41 @@ def clamp_margin(candidate_margin: float) -> float:
     return max(0.0, min(MAX_CANDIDATE_MARGIN, float(candidate_margin)))
 
 
+def ended(account: Account, now: float) -> bool:
+    """True when the user recorded that the subscription has ended."""
+    return account.ends_at is not None and account.ends_at <= now
+
+
+def _quota_end(account: Account, next7: float) -> float:
+    """When the current weekly quota stops: the reset, or an earlier end of the subscription."""
+    return next7 if account.ends_at is None else min(next7, account.ends_at)
+
+
+def week_share(reset: float, now: float, work_days: worktime.WorkDays, tz: tzinfo | None,
+               ends_at: float | None = None) -> float:
+    """``worktime.work_share``, for a week that ``ends_at`` can cut short."""
+    if ends_at is None or ends_at >= reset:
+        return worktime.work_share(reset, now, work_days, tz)
+    start = reset - WEEK_S
+    week = worktime.work_seconds(start, ends_at, work_days, tz)
+    if week <= 0.0:
+        return 1.0
+    return min(1.0, worktime.work_seconds(start, min(now, ends_at), work_days, tz) / week)
+
+
+def reset_terms(capacity: float, elapsed: float, extra: float, redeemed: int) -> tuple[float, float]:
+    """What limit resets add to ``c * u`` and to ``c * e`` of one account in the fleet pace.
+
+    The week of the account holds ``1 + extra + redeemed`` quotas, so the line
+    grows by ``c * (extra + redeemed) * e``. Redeeming sets the used percent
+    to 0 and takes one from the bank; a redeemed quota therefore counts as
+    used until the weekly reset, else the pace would drop to 0 as if the week
+    were untouched. The pace then moves only by the quota that was forfeited.
+    Both are 0.0 with no resets.
+    """
+    return capacity * redeemed, capacity * (extra + redeemed) * elapsed
+
+
 def _weekly(
     account: Account,
     now: float,
@@ -312,9 +353,9 @@ def _weekly(
     reset = account.seven_day.resets_at
     if reset is None:
         return pct7, 0.0, False
-    if work_days is not None:
+    if work_days is not None or account.ends_at is not None:
         next7 = _next_weekly_reset(account.seven_day, now)
-        elapsed = worktime.work_share(next7, now, work_days, tz)
+        elapsed = week_share(next7, now, work_days, tz, account.ends_at)
     elif reset <= now:
         elapsed = ((now - reset) % WEEK_S) / WEEK_S
     else:
@@ -341,10 +382,11 @@ def _fleet_sums(
     tz: tzinfo | None,
 ) -> tuple[float, float, float]:
     """``(sum(c_i * u_i), sum(c_i * e_i), sum(c_i))`` over the measured, not
-    blocked accounts that count (``_weekly``)."""
+    blocked accounts that count (``_weekly``). Limit resets add to all three
+    (``reset_terms``)."""
     used = line = capacity_sum = 0.0
     for account in accounts:
-        if account.blocked:
+        if account.blocked or ended(account, now):
             continue
         weekly = _weekly(account, now, work_days, tz)
         if weekly is None or not weekly[2]:
@@ -354,6 +396,10 @@ def _fleet_sums(
         used += capacity * pct7 / 100.0
         line += capacity * elapsed
         capacity_sum += capacity
+        more_used, more_line = reset_terms(capacity, elapsed, account.extra, account.redeemed)
+        used += more_used
+        line += more_line
+        capacity_sum += capacity * (account.extra + account.redeemed)
     return used, line, capacity_sum
 
 
@@ -398,18 +444,26 @@ def work_rate(
     """The fleet work rate ``R_w``: capacity units per work hour at the pace
     of this week, ``max(rho, RATE_FLOOR) * sum(c_i) / W_h``. 0.0 when no
     account counts. With work exceptions, ``sum(c_i / W_i)`` replaces
-    ``sum(c_i) / W_h``: ``W_i`` is the work hours of the account's own week."""
+    ``sum(c_i) / W_h``: ``W_i`` is the work hours of the account's own week.
+    So does the end of a subscription. Limit resets count in ``c_i``."""
     used, line, capacity_sum = _fleet_sums(accounts, now, work_days, tz)
     rho = used / line if line >= F_FLOOR else 0.0
-    if not isinstance(work_days, worktime.WorkCalendar):
+    if (not isinstance(work_days, worktime.WorkCalendar)
+            and all(a.ends_at is None for a in accounts)):
         return max(rho, RATE_FLOOR) * capacity_sum / worktime.week_work_hours(work_days)
     # Exceptions make the weeks of the accounts differ in length.
     per_hour = 0.0
     for account in accounts:
-        weekly = None if account.blocked else _weekly(account, now, work_days, tz)
+        out = account.blocked or ended(account, now)
+        weekly = None if out else _weekly(account, now, work_days, tz)
         if weekly is not None and weekly[2]:
             reset = _next_weekly_reset(account.seven_day, now)
-            per_hour += plan_capacity(account.plan) / worktime.actual_week_hours(reset, work_days, tz)
+            hours = worktime.actual_week_hours(reset, work_days, tz)
+            if _quota_end(account, reset) < reset:
+                hours = worktime.work_seconds(
+                    reset - WEEK_S, account.ends_at, work_days, tz) / HOUR_S or hours
+            supply = 1.0 + account.extra + account.redeemed
+            per_hour += plan_capacity(account.plan) * supply / hours
     return max(rho, RATE_FLOOR) * per_hour
 
 
@@ -419,14 +473,14 @@ def remaining_work_hours(
     work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
 ) -> float | None:
-    """Work hours from ``now`` to the next weekly reset; ``None`` with no
-    weekly window or no reset time."""
+    """Work hours from ``now`` to the next weekly reset, or to an earlier end
+    of the subscription; ``None`` with no weekly window or no reset time."""
     if account.seven_day is None:
         return None
     next7 = _next_weekly_reset(account.seven_day, now)
     if next7 is None:
         return None
-    return worktime.work_seconds(now, next7, work_days, tz) / HOUR_S
+    return worktime.work_seconds(now, _quota_end(account, next7), work_days, tz) / HOUR_S
 
 
 def deficit(
@@ -436,12 +490,14 @@ def deficit(
     work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
 ) -> float:
-    """``f * e_i * 100 - weekly percent``; 0.0 for an unmeasured account."""
+    """``f * e_i * 100 - weekly percent``; 0.0 for an unmeasured account.
+    With limit resets both sides count the added quotas (``reset_terms``)."""
     weekly = _weekly(account, now, work_days, tz)
     if weekly is None:
         return 0.0
     pct7, elapsed, _ = weekly
-    return f * elapsed * 100.0 - pct7
+    more_used, more_line = reset_terms(100.0, elapsed, account.extra, account.redeemed)
+    return f * elapsed * 100.0 - pct7 + (f * more_line - more_used)
 
 
 def score_account(
@@ -481,6 +537,8 @@ def score_account(
     line5 = threshold - margin
     if account.blocked:
         return Score(account.id, False, 0.0, "blocked")
+    if ended(account, now):
+        return Score(account.id, False, 0.0, "subscription ended")
     pct5, reset5 = _window(account.five_hour, now)
     pct7, reset7 = _window(account.seven_day, now)
     has_5h_limit = _plan_key(account.plan) not in NO_FIVE_HOUR_LIMIT_PLANS
@@ -506,16 +564,19 @@ def score_account(
     # Loss guard: the remaining work time is close to the work time the
     # fleet needs to spend this account's quota up to its real weekly line.
     # A usable account is below that line, so its need is above 0. A reset
-    # time that has passed counts by its next weekly reset.
+    # time that has passed counts by its next weekly reset. Banked limit
+    # resets are quota to spend too.
     next7 = _next_weekly_reset(account.seven_day, now)
     left_h = remaining_work_hours(account, now, work_days, tz)
     guard = False
     if left_h is not None and work_rate:
-        need_h = plan_capacity(account.plan) * (real_line7 - pct7) / 100.0 / work_rate
+        to_spend = real_line7 - pct7 + 100.0 * account.extra
+        need_h = plan_capacity(account.plan) * to_spend / 100.0 / work_rate
         guard = left_h <= GUARD_MARGIN * need_h and left_h < GUARD_CAP_WORK_H
     reason = "loss guard" if guard else "deficit"
     return Score(account.id, True, deficit(account, now, f, work_days, tz),
-                 reason, guard, head7, reset_7d=next7)
+                 reason, guard, head7,
+                 reset_7d=None if next7 is None else _quota_end(account, next7))
 
 
 def _rank_key(s: Score) -> tuple:
