@@ -196,12 +196,15 @@ def _fleet(budget: dict) -> dict:
     return fleet if isinstance(fleet, dict) else {}
 
 
-def _work_days(budget: dict) -> frozenset[int] | None:
-    """The work days of the budget fleet; a missing or bad value reads as all days (None)."""
-    try:
-        return worktime.parse_days(_fleet(budget).get("workDays"))
-    except ValueError:
-        return None
+def _work_days(budget: dict) -> worktime.WorkDays:
+    """The work days and exceptions of the budget fleet; a missing or bad value reads as all days
+    (None) and no exception. The budget lists exceptions from today on; nothing here looks back."""
+    fleet = _fleet(budget)
+    rows = fleet.get("workExceptions")
+    text = ",".join(
+        f"{r.get('date')}={r.get('work')}" for r in rows if isinstance(r, dict)
+    ) if isinstance(rows, list) else ""
+    return worktime.build_calendar(fleet.get("workDays"), text or None)
 
 
 def _accounts(budget: dict) -> list[dict]:
@@ -238,12 +241,13 @@ def _week_inputs(budget: dict) -> list[tuple[float, float, float]]:
     return out
 
 
-def _sustainable_at(inputs, now: float, at: float, days: frozenset[int] | None = None,
+def _sustainable_at(inputs, now: float, at: float, days: worktime.WorkDays = None,
                     tz: tzinfo | None = None) -> float:
     """Before an account's weekly reset: what is left spread over the work minutes to the reset
     (measured from ``now``; with none left, over the wall minutes), at least one minute.
     After it: a whole new week, ``100 * tokensPerPercent / (week work hours * 60)``.
-    ``days`` None counts all days: the wall minutes and 10080 minutes."""
+    ``days`` None counts all days: the wall minutes and 10080 minutes. With work exceptions, the
+    week that ``at`` falls in gives its own work hours."""
     total = 0.0
     week_minutes = worktime.week_work_hours(days) * 60.0 if days is not None else WEEK_MINUTES
     for remaining, per_pct, reset in inputs:
@@ -253,7 +257,11 @@ def _sustainable_at(inputs, now: float, at: float, days: frozenset[int] | None =
                 minutes = (reset - now) / 60.0
             total += remaining / max(minutes, 1.0)
         else:
-            total += 100.0 * per_pct / week_minutes
+            minutes = week_minutes
+            if isinstance(days, worktime.WorkCalendar):
+                weeks = (at - reset) // worktime.WEEK_S + 1
+                minutes = worktime.actual_week_hours(reset + weeks * worktime.WEEK_S, days, tz) * 60.0
+            total += 100.0 * per_pct / minutes
     return total
 
 

@@ -57,7 +57,9 @@ so that the weekly percent used is about the same on every account.
    ``rho = sum(c_i * u_i) / sum(c_i * e_i)`` over the accounts of the sums.
    The fleet work rate is ``R_w = max(rho, RATE_FLOOR) * sum(c_i) / W_h``
    capacity units per work hour, where ``W_h`` is the work hours of one
-   full week (``worktime.week_work_hours``). The need of an account is
+   full week (``worktime.week_work_hours``); with work exceptions, the
+   sum is of ``c_i / W_i`` over each account's own week
+   (``worktime.actual_week_hours``). The need of an account is
    ``c_i * (weekly line - weekly percent) / 100 / R_w`` work hours (the
    real weekly line, without the candidate margin). A usable account is a
    guard account when its remaining work time to its next weekly reset is
@@ -288,7 +290,7 @@ def clamp_margin(candidate_margin: float) -> float:
 def _weekly(
     account: Account,
     now: float,
-    work_days: frozenset[int] | None = None,
+    work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
 ) -> tuple[float, float, bool] | None:
     """``(weekly percent, elapsed share e, counts in the fleet sums)``.
@@ -335,7 +337,7 @@ def _next_weekly_reset(window: Window, now: float) -> float | None:
 def _fleet_sums(
     accounts: Sequence[Account],
     now: float,
-    work_days: frozenset[int] | None,
+    work_days: worktime.WorkDays,
     tz: tzinfo | None,
 ) -> tuple[float, float, float]:
     """``(sum(c_i * u_i), sum(c_i * e_i), sum(c_i))`` over the measured, not
@@ -358,7 +360,7 @@ def _fleet_sums(
 def line_height(
     accounts: Sequence[Account],
     now: float,
-    work_days: frozenset[int] | None = None,
+    work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
 ) -> float:
     """The height ``f`` of the line, from the current readings only.
@@ -376,7 +378,7 @@ def line_height(
 def fleet_pace(
     accounts: Sequence[Account],
     now: float,
-    work_days: frozenset[int] | None = None,
+    work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
 ) -> float | None:
     """``rho = sum(c_i * u_i) / sum(c_i * e_i)``; ``None`` when the
@@ -390,21 +392,31 @@ def fleet_pace(
 def work_rate(
     accounts: Sequence[Account],
     now: float,
-    work_days: frozenset[int] | None = None,
+    work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
 ) -> float:
     """The fleet work rate ``R_w``: capacity units per work hour at the pace
     of this week, ``max(rho, RATE_FLOOR) * sum(c_i) / W_h``. 0.0 when no
-    account counts."""
+    account counts. With work exceptions, ``sum(c_i / W_i)`` replaces
+    ``sum(c_i) / W_h``: ``W_i`` is the work hours of the account's own week."""
     used, line, capacity_sum = _fleet_sums(accounts, now, work_days, tz)
     rho = used / line if line >= F_FLOOR else 0.0
-    return max(rho, RATE_FLOOR) * capacity_sum / worktime.week_work_hours(work_days)
+    if not isinstance(work_days, worktime.WorkCalendar):
+        return max(rho, RATE_FLOOR) * capacity_sum / worktime.week_work_hours(work_days)
+    # Exceptions make the weeks of the accounts differ in length.
+    per_hour = 0.0
+    for account in accounts:
+        weekly = None if account.blocked else _weekly(account, now, work_days, tz)
+        if weekly is not None and weekly[2]:
+            reset = _next_weekly_reset(account.seven_day, now)
+            per_hour += plan_capacity(account.plan) / worktime.actual_week_hours(reset, work_days, tz)
+    return max(rho, RATE_FLOOR) * per_hour
 
 
 def remaining_work_hours(
     account: Account,
     now: float,
-    work_days: frozenset[int] | None = None,
+    work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
 ) -> float | None:
     """Work hours from ``now`` to the next weekly reset; ``None`` with no
@@ -421,7 +433,7 @@ def deficit(
     account: Account,
     now: float,
     f: float,
-    work_days: frozenset[int] | None = None,
+    work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
 ) -> float:
     """``f * e_i * 100 - weekly percent``; 0.0 for an unmeasured account."""
@@ -442,7 +454,7 @@ def score_account(
     f: float = 1.0,
     min_headroom: bool = True,
     work_rate: float | None = None,
-    work_days: frozenset[int] | None = None,
+    work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
 ) -> Score:
     """Score one account. ``usable`` is False at or over a switch line.
@@ -519,7 +531,7 @@ def _ranked(accounts: Sequence[Account], now: float, *, threshold: float,
             min_headroom: bool = True,
             lines: AccountLines | None = None,
             rate: float | None = None,
-            work_days: frozenset[int] | None = None,
+            work_days: worktime.WorkDays = None,
             tz: tzinfo | None = None) -> list[Score]:
     """Usable accounts, best first (see ``_rank_key``). Each account is
     scored on its own lines (``_lines_of``). ``f`` and the fleet work rate
@@ -548,7 +560,7 @@ def rank(
     weekly_threshold: float | None = None,
     candidate_margin: float = DEFAULT_CANDIDATE_MARGIN,
     lines: AccountLines | None = None,
-    work_days: frozenset[int] | None = None,
+    work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
 ) -> list[int]:
     """Return the ids of usable accounts, best first.
@@ -582,7 +594,7 @@ def _active_score(accounts: Sequence[Account], active_id: int | None,
                   weekly_threshold: float | None, f: float,
                   lines: AccountLines | None = None,
                   rate: float | None = None,
-                  work_days: frozenset[int] | None = None,
+                  work_days: worktime.WorkDays = None,
                   tz: tzinfo | None = None) -> Score | None:
     """Score of the active account, or ``None`` when it is not in the list."""
     # The active account is judged against the user's lines only: the
@@ -622,7 +634,7 @@ def decide(
     candidate_margin: float = DEFAULT_CANDIDATE_MARGIN,
     burn_rate: float = 0.0,
     lines: AccountLines | None = None,
-    work_days: frozenset[int] | None = None,
+    work_days: worktime.WorkDays = None,
     tz: tzinfo | None = None,
 ) -> Decision:
     """Decide whether to leave the active account, and for which account.

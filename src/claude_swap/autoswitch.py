@@ -73,6 +73,7 @@ from claude_swap.poll_policy import (
 from claude_swap.settings import (
     AutoSwitchSettings,
     atomic_write_json,
+    load_work_exceptions,
     log_unrecognized_keys,
     parse_model_names,
 )
@@ -725,14 +726,12 @@ def _weekly_for(
     return weekly_threshold
 
 
-def _work_days_of(settings: AutoSwitchSettings) -> frozenset[int] | None:
-    """The work days of ``settings`` for ``balance``; ``None`` (all days)
-    for a text that does not parse. Settings read from the file or the
-    command line are already in the normal form."""
-    try:
-        return worktime.parse_days(settings.work_days)
-    except ValueError:
-        return None
+def _work_days_of(settings: AutoSwitchSettings, backup_root: Path) -> worktime.WorkDays:
+    """The work time for ``balance``: the days of ``settings`` (the file or
+    the command line) and the exceptions of the settings file. The exceptions
+    are read at each call, so a running engine follows a change that another
+    process makes. A bad text reads as all days, or as no exception."""
+    return worktime.build_calendar(settings.work_days, load_work_exceptions(backup_root))
 
 
 def _balance_accounts(
@@ -3808,7 +3807,7 @@ class AutoSwitchEngine:
             "lines": {
                 int(num): (lines[num], weekly[num]) for num in weekly
             },
-            "work_days": _work_days_of(settings),
+            "work_days": _work_days_of(settings, self.switcher.backup_dir),
             "tz": None,
         }
 
